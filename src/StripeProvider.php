@@ -3,7 +3,9 @@
 namespace Elcreator\aFinaStripe;
 
 use Elcreator\aFina\Connections\ConnectionInterface;
+use Elcreator\aFina\Events\Money;
 use Elcreator\aFina\Finance\Contracts\PaymentProviderInterface;
+use Elcreator\aFina\Finance\Contracts\RecoversCreate;
 use Elcreator\aFina\Finance\Contracts\WebhookPaymentProvider;
 use Elcreator\aFina\Finance\Data\FactKind;
 use Elcreator\aFina\Finance\Data\OutcomeStatus;
@@ -36,7 +38,7 @@ use Stripe\WebhookSignature;
  * never touches this server); query() and recovery() read it back. Webhook handling
  * is verified and normalized here. Money facts come only from verified webhooks.
  */
-final class StripeProvider implements PaymentProviderInterface, WebhookPaymentProvider
+final class StripeProvider implements PaymentProviderInterface, WebhookPaymentProvider, RecoversCreate
 {
     public const ID = 'stripe';
 
@@ -53,6 +55,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         'checkout.session.completed',
         'checkout.session.async_payment_succeeded',
     ];
+
+    private const INTENT_SUCCEEDED = 'payment_intent.succeeded';
 
     /** @param ClientInterface|null $http test seam; null uses the SDK's cURL client */
     public function __construct(private ?ClientInterface $http = null)
@@ -248,14 +252,19 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     }
 
     /**
-     * Money facts come from Checkout Session events only: the session id is what the kernel
-     * stored as the remote payment id. payment_intent.* and charge.* events (including refunds)
-     * carry no session id and no payment authority here, so they yield no fact. The fact identity
-     * is the PaymentIntent id, shared by every event that reports the same capture.
+     * Money facts come from Checkout Session events, linked by the session id the kernel stored
+     * as the remote payment id, and from payment_intent.succeeded, linked by the afina_payment_id
+     * the session copied onto its PaymentIntent, so a lost session event does not lose the capture.
+     * The fact identity is the PaymentIntent id on both paths, so they never yield two facts.
+     * Other payment_intent.* and charge.* events (including refunds) yield no fact.
      */
     public function normalize(VerifiedNotification $notification): ProviderFacts
     {
         $d = $notification->data;
+
+        if ($notification->eventType === self::INTENT_SUCCEEDED) {
+            return $this->intentCapture($d);
+        }
 
         if (!in_array($notification->eventType, self::SESSION_EVENTS, true) || !is_string($d['session'] ?? null)) {
             return ProviderFacts::none();
@@ -284,18 +293,46 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             return ProviderFacts::none();
         }
 
-        $money = is_int($d['amount'] ?? null) && is_string($d['currency'] ?? null) ? StripeAmount::fromStripe($d['amount'], $d['currency']) : null;
+        return new ProviderFacts(new ProviderFact(FactKind::CAPTURE, $intent, $d['session'], $ref, self::captured($d), $at, 'card', $evidence));
+    }
 
-        if ($money === null) {
-            throw new FinanceException('The Stripe capture amount is not representable.');
+    /** Only a PaymentIntent carrying our payment id is ours: other integrations may share the account. */
+    private function intentCapture(array $d): ProviderFacts
+    {
+        $intent = $d['payment_intent'] ?? null;
+        $ref = $d['payment_ref'] ?? null;
+
+        if (!is_string($intent) || $intent === '' || !is_string($ref) || $ref === '') {
+            return ProviderFacts::none();
         }
 
-        return new ProviderFacts(new ProviderFact(FactKind::CAPTURE, $intent, $d['session'], $ref, $money, $at, 'card', $evidence));
+        $at = gmdate('Y-m-d\TH:i:s.000\Z', (int) ($d['created'] ?? 0));
+
+        return new ProviderFacts(new ProviderFact(FactKind::CAPTURE, $intent, $intent, $ref, self::captured($d), $at, 'card', ['payment_intent' => $intent]));
+    }
+
+    private static function captured(array $d): Money
+    {
+        $money = is_int($d['amount'] ?? null) && is_string($d['currency'] ?? null) ? StripeAmount::fromStripe($d['amount'], $d['currency']) : null;
+
+        return $money ?? throw new FinanceException('The Stripe capture amount is not representable.');
     }
 
     /** @return array<string, scalar|null> */
     private static function minimalData(string $type, array $object, int $created): array
     {
+        if ($type === self::INTENT_SUCCEEDED && is_string($object['id'] ?? null)) {
+            $ref = $object['metadata']['afina_payment_id'] ?? null;
+
+            return array_filter([
+                'payment_intent' => $object['id'],
+                'payment_ref' => is_string($ref) ? $ref : null,
+                'amount' => is_int($object['amount_received'] ?? null) ? $object['amount_received'] : null,
+                'currency' => is_string($object['currency'] ?? null) ? $object['currency'] : null,
+                'created' => $created,
+            ], static fn ($v) => $v !== null);
+        }
+
         if (!in_array($type, self::SESSION_EVENTS, true) || !is_string($object['id'] ?? null)) {
             return [];
         }
@@ -319,12 +356,34 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             ApiRequestor::setHttpClient($this->http);
         }
 
-        return new StripeClient([
+        $config = [
             'api_key' => $secret,
             'stripe_version' => StripeApi::API_VERSION,
             // Retries belong to the kernel operation, which reuses the same idempotency key.
             'max_network_retries' => 0,
-        ]);
+        ];
+        $base = self::testApiBase($secret);
+
+        if ($base !== null) {
+            $config['api_base'] = $base;
+        }
+
+        return new StripeClient($config);
+    }
+
+    /**
+     * `AFINA_STRIPE_API_BASE` (e.g. a stripe-mock URL) applies to test keys only, so a live
+     * key is never sent anywhere but Stripe.
+     */
+    private static function testApiBase(string $secret): ?string
+    {
+        $base = getenv('AFINA_STRIPE_API_BASE');
+
+        if (!is_string($base) || $base === '' || !str_starts_with($secret, 'sk_test_')) {
+            return null;
+        }
+
+        return filter_var($base, FILTER_VALIDATE_URL) !== false ? rtrim($base, '/') : null;
     }
 
     /** @return string|null a rejection code when the request cannot be sent at all */
@@ -363,7 +422,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
         return [
             'mode' => 'payment',
-            'payment_method_types' => ['card'],
+            // API 2026-09-30 and later: `payment_method_types` was removed from Checkout Session create.
+            'allowed_payment_method_types' => ['card'],
             'client_reference_id' => $request->paymentId,
             'success_url' => $request->metadata['success_url'],
             'cancel_url' => $request->metadata['cancel_url'],

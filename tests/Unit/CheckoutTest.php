@@ -67,6 +67,30 @@ it('creates a hosted Checkout Session and returns the redirect', function () {
         ->and($params['success_url'])->toBe('https://shop.example/ok');
 });
 
+it('limits Checkout to cards with the parameter the pinned API version accepts', function () {
+    $http = (new FakeStripeHttp())->reply(stripeSession());
+    (new StripeProvider($http))->create(stripeRequest());
+
+    expect($http->requests[0]['params'])->not->toHaveKey('payment_method_types')
+        ->and($http->requests[0]['params']['allowed_payment_method_types'])->toBe(['card']);
+});
+
+it('sends test keys to AFINA_STRIPE_API_BASE and never live keys', function (string $env, string $secret, string $host) {
+    putenv('AFINA_STRIPE_API_BASE=http://stripe-mock:12111/');
+
+    try {
+        $http = (new FakeStripeHttp())->reply(stripeSession());
+        (new StripeProvider($http))->create(stripeRequest(['env' => $env, 'secret' => $secret]));
+    } finally {
+        putenv('AFINA_STRIPE_API_BASE');
+    }
+
+    expect($http->requests[0]['url'])->toStartWith($host);
+})->with([
+    'test key' => ['test', 'sk_test_fake_123', 'http://stripe-mock:12111/v1/'],
+    'live key' => ['live', 'sk_live_fake_123', 'https://api.stripe.com/v1/'],
+]);
+
 it('keeps metadata to opaque references only', function () {
     $http = (new FakeStripeHttp())->reply(stripeSession());
     (new StripeProvider($http))->create(stripeRequest(['metadata' => [
