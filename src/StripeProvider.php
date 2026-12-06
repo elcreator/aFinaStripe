@@ -5,15 +5,18 @@ namespace Elcreator\aFinaStripe;
 use Elcreator\aFina\Connections\ConnectionInterface;
 use Elcreator\aFina\Finance\Contracts\PaymentProviderInterface;
 use Elcreator\aFina\Finance\Contracts\WebhookPaymentProvider;
+use Elcreator\aFina\Finance\Data\FactKind;
 use Elcreator\aFina\Finance\Data\OutcomeStatus;
 use Elcreator\aFina\Finance\Data\PaymentRequest;
 use Elcreator\aFina\Finance\Data\PaymentResult;
+use Elcreator\aFina\Finance\Data\ProviderFact;
 use Elcreator\aFina\Finance\Data\ProviderFacts;
 use Elcreator\aFina\Finance\Data\ProviderHealth;
 use Elcreator\aFina\Finance\Data\ProviderManifest;
 use Elcreator\aFina\Finance\Data\VerifiedNotification;
 use Elcreator\aFina\Finance\Data\WebhookRequest;
 use Elcreator\aFina\Finance\Data\ScopedCredentials;
+use Elcreator\aFina\Finance\FinanceException;
 use Elcreator\aFina\Finance\Webhooks\WebhookVerificationException;
 use Elcreator\aFina\Operations\OperationContext;
 use Elcreator\aFina\Operations\Recovery;
@@ -23,13 +26,15 @@ use Stripe\Exception\ApiConnectionException;
 use Stripe\Exception\ApiErrorException;
 use Stripe\Exception\IdempotencyException;
 use Stripe\Exception\RateLimitException;
+use Stripe\Exception\SignatureVerificationException;
 use Stripe\HttpClient\ClientInterface;
 use Stripe\StripeClient;
+use Stripe\WebhookSignature;
 
 /**
  * Stripe provider. create() opens a hosted Checkout Session (full redirect, card data
  * never touches this server); query() and recovery() read it back. Webhook handling
- * arrives in the next cards. Money facts come only from verified webhooks.
+ * is verified and normalized here. Money facts come only from verified webhooks.
  */
 final class StripeProvider implements PaymentProviderInterface, WebhookPaymentProvider
 {
@@ -40,6 +45,14 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
     /** Most pages of recent sessions recovery scans before giving up as inconclusive. */
     private const RECOVERY_PAGES = 5;
+
+    /** Seconds a signed timestamp may differ from now (Stripe's default window). */
+    private const SIGNATURE_TOLERANCE = 300;
+
+    private const SESSION_EVENTS = [
+        'checkout.session.completed',
+        'checkout.session.async_payment_succeeded',
+    ];
 
     /** @param ClientInterface|null $http test seam; null uses the SDK's cURL client */
     public function __construct(private ?ClientInterface $http = null)
@@ -192,14 +205,112 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         }
     }
 
+    /**
+     * Authenticates the exact raw body with the connection's signing secret and a timestamp
+     * tolerance, then keeps only the identifiers and amounts normalize() needs: no billing
+     * details, email or names are retained in the receipt.
+     */
     public function verify(WebhookRequest $request): VerifiedNotification
     {
-        throw new WebhookVerificationException('Stripe webhook verification is not implemented yet.');
+        $secret = (string) $request->credentials->get('webhook_secret');
+
+        // Unreadable secret is not a forgery: the kernel answers 503 so Stripe retries.
+        if ($secret === '') {
+            throw new \RuntimeException('The webhook signing secret is not available.');
+        }
+
+        try {
+            WebhookSignature::verifyHeader($request->rawBody, (string) $request->header('Stripe-Signature'), $secret, self::SIGNATURE_TOLERANCE);
+        } catch (SignatureVerificationException) {
+            throw new WebhookVerificationException('Invalid Stripe signature.');
+        }
+
+        $event = json_decode($request->rawBody, true);
+        $object = is_array($event) ? ($event['data']['object'] ?? null) : null;
+
+        if (!is_array($event) || !is_string($event['id'] ?? null) || !is_string($event['type'] ?? null)
+            || !is_bool($event['livemode'] ?? null) || !is_array($object)) {
+            throw new WebhookVerificationException('Malformed Stripe event.');
+        }
+
+        try {
+            return new VerifiedNotification(
+                $event['id'],
+                $event['type'],
+                $event['livemode'] ? 'live' : 'test',
+                is_string($event['account'] ?? null) ? $event['account'] : '',
+                VerifiedNotification::hashBody($request->rawBody),
+                self::minimalData($event['type'], $object, (int) ($event['created'] ?? 0)),
+            );
+        } catch (FinanceException) {
+            throw new WebhookVerificationException('Malformed Stripe event.');
+        }
     }
 
+    /**
+     * Money facts come from Checkout Session events only: the session id is what the kernel
+     * stored as the remote payment id. payment_intent.* and charge.* events (including refunds)
+     * carry no session id and no payment authority here, so they yield no fact. The fact identity
+     * is the PaymentIntent id, shared by every event that reports the same capture.
+     */
     public function normalize(VerifiedNotification $notification): ProviderFacts
     {
-        return ProviderFacts::none();
+        $d = $notification->data;
+
+        if (!in_array($notification->eventType, self::SESSION_EVENTS, true) || !is_string($d['session'] ?? null)) {
+            return ProviderFacts::none();
+        }
+
+        $paid = $notification->eventType === 'checkout.session.async_payment_succeeded'
+            || in_array($d['payment_status'] ?? '', ['paid', 'no_payment_required'], true);
+        $intent = $d['payment_intent'] ?? null;
+        $ref = is_string($d['payment_ref'] ?? null) ? $d['payment_ref'] : null;
+        $at = gmdate('Y-m-d\TH:i:s.000\Z', (int) ($d['created'] ?? 0));
+        $evidence = array_filter([
+            'checkout_session' => $d['session'],
+            'payment_intent' => $intent,
+            'payment_status' => $d['payment_status'] ?? null,
+        ], static fn ($v) => $v !== null);
+
+        if (!$paid) {
+            // Delayed method: the session completed but money has not moved yet.
+            return $notification->eventType === 'checkout.session.completed'
+                ? new ProviderFacts(new ProviderFact(FactKind::PENDING, $d['session'], $d['session'], $ref, null, $at, 'card', $evidence))
+                : ProviderFacts::none();
+        }
+
+        // Nothing to capture without a PaymentIntent (e.g. a fully discounted session).
+        if (!is_string($intent) || $intent === '') {
+            return ProviderFacts::none();
+        }
+
+        $money = is_int($d['amount'] ?? null) && is_string($d['currency'] ?? null) ? StripeAmount::fromStripe($d['amount'], $d['currency']) : null;
+
+        if ($money === null) {
+            throw new FinanceException('The Stripe capture amount is not representable.');
+        }
+
+        return new ProviderFacts(new ProviderFact(FactKind::CAPTURE, $intent, $d['session'], $ref, $money, $at, 'card', $evidence));
+    }
+
+    /** @return array<string, scalar|null> */
+    private static function minimalData(string $type, array $object, int $created): array
+    {
+        if (!in_array($type, self::SESSION_EVENTS, true) || !is_string($object['id'] ?? null)) {
+            return [];
+        }
+
+        $ref = $object['metadata']['afina_payment_id'] ?? $object['client_reference_id'] ?? null;
+
+        return array_filter([
+            'session' => $object['id'],
+            'payment_intent' => is_string($object['payment_intent'] ?? null) ? $object['payment_intent'] : null,
+            'payment_ref' => is_string($ref) ? $ref : null,
+            'payment_status' => is_string($object['payment_status'] ?? null) ? $object['payment_status'] : null,
+            'amount' => is_int($object['amount_total'] ?? null) ? $object['amount_total'] : null,
+            'currency' => is_string($object['currency'] ?? null) ? $object['currency'] : null,
+            'created' => $created,
+        ], static fn ($v) => $v !== null);
     }
 
     private function client(string $secret): StripeClient
