@@ -1,0 +1,126 @@
+<?php
+
+use Elcreator\aFina\Connections\ConnectionChange;
+use Elcreator\aFina\Connections\ConnectionRepository;
+use Elcreator\aFina\Finance\Contracts\PaymentProviderInterface;
+use Elcreator\aFina\Finance\Contracts\WebhookPaymentProvider;
+use Elcreator\aFina\Finance\Data\ProviderManifest;
+use Elcreator\aFina\Finance\ProviderRegistry;
+use Elcreator\aFina\Finance\Testing\MockPaymentProvider;
+use Elcreator\aFina\Security\Crypt;
+use Elcreator\aFina\Security\SecretMask;
+use Elcreator\aFinaStripe\StripeApi;
+use Elcreator\aFinaStripe\StripeProvider;
+use Elcreator\aFinaStripe\aFinaStripeServiceProvider;
+
+beforeEach(function () {
+    $this->app = stripeBoot();
+    $this->app->singleton(ProviderRegistry::class);
+});
+
+it('registers the provider through the Finance registry without instantiating it', function () {
+    (new aFinaStripeServiceProvider($this->app))->register();
+    $registry = $this->app->make(ProviderRegistry::class);
+
+    expect($registry->has('stripe'))->toBeTrue()
+        ->and($registry->manifest('stripe')->package)->toBe('elcreator/afinastripe')
+        ->and($registry->provider('stripe'))->toBeInstanceOf(StripeProvider::class)
+        ->and($registry->webhookProvider('stripe'))->toBeInstanceOf(WebhookPaymentProvider::class)
+        ->and($registry->provider('stripe'))->toBeInstanceOf(PaymentProviderInterface::class);
+});
+
+it('registers when the registry was already resolved, and only once', function () {
+    $registry = $this->app->make(ProviderRegistry::class);
+    $provider = new aFinaStripeServiceProvider($this->app);
+    $provider->register();
+    $provider->register();
+
+    expect($registry->has('stripe'))->toBeTrue()->and($registry->all())->toHaveCount(1);
+});
+
+it('declares create and webhooks only, no capture, refund, cancel or authorize', function () {
+    $manifest = StripeProvider::manifestDefinition();
+
+    expect($manifest->capabilities)->toBe([ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS])
+        ->and($manifest->has('capture'))->toBeFalse()
+        ->and($manifest->has('refund'))->toBeFalse()
+        ->and($manifest->has('cancel'))->toBeFalse()
+        ->and($manifest->has('authorize'))->toBeFalse()
+        ->and($manifest->webhookAuth)->toBe('signature')
+        ->and($manifest->apiVersions)->toBe([StripeApi::API_VERSION]);
+
+    expect(array_intersect(['authorize', 'capture', 'cancel', 'refund'], get_class_methods(StripeProvider::class)))->toBe([]);
+});
+
+it('declares the connection schema with encrypted secrets', function () {
+    $manifest = StripeProvider::manifestDefinition();
+    $keys = array_column($manifest->configSchema, 'key');
+
+    expect($keys)->toBe(['secret_key', 'webhook_secret', 'account_id', 'environment'])
+        ->and($manifest->secretKeys())->toBe(StripeProvider::SECRET_FIELDS)
+        ->and(array_column($manifest->configSchema, 'options', 'key')['environment'])->toBe(['test', 'live']);
+});
+
+it('pins the Stripe SDK major and API version', function () {
+    $composer = json_decode(file_get_contents(dirname(__DIR__, 2) . '/composer.json'), true);
+
+    expect($composer['require']['stripe/stripe-php'])->toBe('^' . StripeApi::SDK_MAJOR . '.1')
+        ->and($composer['license'])->toBe('GPL-3.0-or-later')
+        ->and(StripeApi::API_VERSION)->toMatch('/^\d{4}-\d{2}-\d{2}\.[a-z]+$/');
+
+    if (class_exists(\Stripe\Util\ApiVersion::class)) {
+        expect((int) explode('.', \Stripe\Stripe::VERSION)[0])->toBe(StripeApi::SDK_MAJOR);
+    }
+});
+
+it('keeps secrets out of masked output, health and notifications', function () {
+    $repo = new ConnectionRepository(new Crypt(Crypt::generateKey()));
+    $connection = $repo->upsert(new ConnectionChange('stripe', 'payment', 'test', 'acct_fake', 'active', ['environment' => 'test']));
+    $connection = $repo->replaceCredentials($connection->id(), 0, [
+        'secret_key' => STRIPE_FAKE_SECRET_KEY,
+        'webhook_secret' => STRIPE_FAKE_WEBHOOK_SECRET,
+    ]);
+
+    $health = (new StripeProvider())->health($connection);
+    $dump = json_encode([$connection->toArray(), $health->toArray()]);
+    $masked = SecretMask::fields($repo->credentials($connection->id()), StripeProvider::SECRET_FIELDS);
+
+    expect($dump)->not->toContain(STRIPE_FAKE_SECRET_KEY)->not->toContain(STRIPE_FAKE_WEBHOOK_SECRET)
+        ->and($masked['secret_key'])->toBe(SecretMask::MASK)
+        ->and($masked['webhook_secret'])->toBe(SecretMask::MASK)
+        ->and(SecretMask::scrub('Invalid key ' . STRIPE_FAKE_SECRET_KEY, array_values($repo->credentials($connection->id()))))->not->toContain(STRIPE_FAKE_SECRET_KEY);
+});
+
+it('fails create and webhook stubs closed without echoing secrets', function () {
+    $repo = new ConnectionRepository(new Crypt(Crypt::generateKey()));
+    $connection = $repo->upsert(new ConnectionChange('stripe', 'payment', 'test', 'acct_fake', 'active'));
+    $credentials = new \Elcreator\aFina\Finance\Data\ScopedCredentials(static fn () => ['webhook_secret' => STRIPE_FAKE_WEBHOOK_SECRET]);
+    $request = new \Elcreator\aFina\Finance\Data\WebhookRequest($connection, '{}', ['stripe-signature' => 't=1,v1=00'], new DateTimeImmutable(), $credentials);
+
+    try {
+        (new StripeProvider())->verify($request);
+        $message = '';
+    } catch (\Elcreator\aFina\Finance\Webhooks\WebhookVerificationException $e) {
+        $message = $e->getMessage();
+    }
+
+    expect($message)->not->toBe('')->not->toContain(STRIPE_FAKE_WEBHOOK_SECRET)
+        ->and(var_export($request, true))->not->toContain(STRIPE_FAKE_WEBHOOK_SECRET);
+});
+
+it('leaves aFina working without this package: the registry has no stripe', function () {
+    $registry = $this->app->make(ProviderRegistry::class);
+    $registry->registerProvider(MockPaymentProvider::manifestDefinition(), MockPaymentProvider::class);
+
+    expect($registry->has('stripe'))->toBeFalse()
+        ->and(array_map(fn ($m) => $m->id, $registry->all()))->toBe(['mock'])
+        ->and($registry->webhookProvider('stripe'))->toBeNull()
+        ->and(fn () => $registry->provider('stripe'))->toThrow(\Elcreator\aFina\Finance\ProviderException::class, 'not available');
+
+    // The kernel never references this package.
+    $kernel = '';
+    foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator(AFINASTRIPE_AFINA_PATH . '/src', FilesystemIterator::SKIP_DOTS)) as $file) {
+        $kernel .= file_get_contents($file->getPathname());
+    }
+    expect($kernel)->not->toContain('aFinaStripe');
+});
