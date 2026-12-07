@@ -1,0 +1,91 @@
+<?php
+
+use Carbon\Carbon;
+use Elcreator\aFina\Events\Money;
+use Elcreator\aFina\Finance\Contracts\RecoversCreate;
+use Elcreator\aFina\Finance\Data\ExecutionContext;
+use Elcreator\aFina\Finance\Payments\InitiatedPayment;
+use Elcreator\aFina\Finance\Payments\PaymentInitiation;
+use Elcreator\aFina\Finance\Payments\PaymentInitiator;
+use Elcreator\aFinaStripe\StripeProvider;
+use Illuminate\Container\Container;
+use Illuminate\Support\Facades\DB;
+
+require_once __DIR__ . '/../Support/stripe_finance.php';
+
+beforeEach(function () {
+    $this->app = stripeFinanceBoot();
+    $this->http = (new ReflectionProperty(StripeProvider::class, 'http'))->getValue($this->app->make(StripeProvider::class));
+});
+
+afterEach(function () {
+    Carbon::setTestNow();
+});
+
+function stripeFinanceInitiate(): InitiatedPayment
+{
+    $connection = stripeFinanceConnectionFor('test');
+    $context = new ExecutionContext('test', $connection->id(), $connection->accountKey(), STRIPE_FIN_CORRELATION, 'evo-web-user:42');
+
+    return Container::getInstance()->make(PaymentInitiator::class)->initiate(new PaymentInitiation(
+        $context, new Money(12500, 'EUR'), 'scommerce', 'order', '813', 'checkout:813:1', 'final', 'card',
+        ['success_url' => 'https://shop.example/ok', 'cancel_url' => 'https://shop.example/cancel'],
+    ));
+}
+
+/** The session Stripe opened for the first, timed-out create of a payment. */
+function stripeOpenedSession(string $paymentUuid, array $over = []): array
+{
+    $key = stripeFinancePayment($paymentUuid)->create_operation_key;
+
+    return stripeSession($over + ['id' => 'cs_test_Recovered1', 'url' => 'https://checkout.stripe.com/c/pay/cs_test_Recovered1', 'metadata' => [
+        'afina_payment_id' => $paymentUuid,
+        'afina_operation' => substr(hash('sha256', $key), 0, 32),
+    ]]);
+}
+
+it('implements the optional create recovery contract', function () {
+    expect(new StripeProvider())->toBeInstanceOf(RecoversCreate::class);
+});
+
+it('recovers a timed-out create through the kernel initiator without a second session', function () {
+    $this->http->timeout();
+    $lost = stripeFinanceInitiate();
+
+    $this->http->reply(['object' => 'list', 'has_more' => false, 'data' => [stripeOpenedSession($lost->paymentId)]]);
+    $retry = stripeFinanceInitiate();
+    $again = stripeFinanceInitiate();
+    $posts = array_values(array_filter($this->http->requests, static fn ($r) => $r['method'] === 'post'));
+
+    expect($lost->status)->toBe('unknown')
+        ->and($retry->status)->toBe('pending')
+        ->and($retry->operation->recovered)->toBeTrue()
+        ->and($retry->result->redirectUrl)->toBe('https://checkout.stripe.com/c/pay/cs_test_Recovered1')
+        ->and($again->paymentId)->toBe($lost->paymentId)
+        ->and(stripeFinancePayment($lost->paymentId)->remote_payment_id)->toBe('cs_test_Recovered1')
+        ->and($posts)->toHaveCount(1)
+        ->and($this->http->requests)->toHaveCount(2)
+        ->and(DB::table('afina_operations')->value('recovery_strategy'))->toBe('query');
+
+    // The customer pays; only the PaymentIntent event arrives, and it still captures once.
+    $body = stripeEvent('evt_fake_rc1', 'payment_intent.succeeded', [
+        'id' => 'pi_3FakeIntent1', 'object' => 'payment_intent', 'status' => 'succeeded', 'amount' => 12500,
+        'amount_received' => 12500, 'currency' => 'eur', 'metadata' => ['afina_payment_id' => $lost->paymentId],
+    ]);
+
+    expect(stripeDeliver($body)->outcome)->toBe('accepted')
+        ->and(stripeFinancePayment($lost->paymentId)->status)->toBe('captured')
+        ->and(stripeCaptures())->toHaveCount(1);
+});
+
+it('fails the payment when the recovered session has already expired', function () {
+    $this->http->timeout();
+    $lost = stripeFinanceInitiate();
+
+    $this->http->reply(['object' => 'list', 'has_more' => false, 'data' => [stripeOpenedSession($lost->paymentId, ['status' => 'expired', 'url' => null])]]);
+    $retry = stripeFinanceInitiate();
+
+    expect($retry->status)->toBe('failed')
+        ->and(DB::table('afina_operations')->value('state'))->toBe('failed')
+        ->and(DB::table('afina_operations')->value('last_error'))->toBe('session_expired');
+});

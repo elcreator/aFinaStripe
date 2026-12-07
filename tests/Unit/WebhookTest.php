@@ -28,6 +28,61 @@ function stripeSettled(): array
     return DB::table('afina_finance_webhook_receipts')->pluck('status')->unique()->values()->all();
 }
 
+/** A recorded-shape payment_intent.succeeded; the session copied afina_payment_id onto the PaymentIntent. */
+function stripeIntentSucceeded(string $eventId, ?string $paymentUuid, array $over = []): string
+{
+    return stripeEvent($eventId, 'payment_intent.succeeded', $over + [
+        'id' => 'pi_3FakeIntent1', 'object' => 'payment_intent', 'status' => 'succeeded', 'livemode' => false,
+        'amount' => 12500, 'amount_received' => 12500, 'currency' => 'eur',
+        'metadata' => $paymentUuid === null ? [] : ['afina_payment_id' => $paymentUuid, 'afina_operation' => 'f' . str_repeat('0', 31)],
+        'receipt_email' => STRIPE_FIN_PII_EMAIL,
+    ]);
+}
+
+it('captures from payment_intent.succeeded when the session event is lost', function () {
+    [$pay, $cs] = stripeFinancePay();
+
+    $response = stripeDeliver(stripeIntentSucceeded('evt_fake_i1', $pay));
+    $row = stripeFinancePayment($pay);
+
+    expect($response->outcome)->toBe('accepted')
+        ->and(stripeSettled())->toBe(['done'])
+        ->and($row->status)->toBe('captured')
+        ->and($row->remote_payment_id)->toBe($cs)
+        ->and(DB::table('afina_transactions')->value('provider_fact_id'))->toBe('pi_3FakeIntent1')
+        ->and(stripeCaptures())->toHaveCount(1);
+});
+
+it('keeps one capture when payment_intent.succeeded arrives before the session event', function () {
+    [$pay, $cs] = stripeFinancePay();
+
+    stripeDeliver(stripeIntentSucceeded('evt_fake_i2', $pay));
+    stripeDeliver(stripeSessionEvent('evt_fake_i3', 'checkout.session.completed', $cs, $pay));
+
+    expect(stripeSettled())->toBe(['done'])
+        ->and(DB::table('afina_transactions')->count())->toBe(1)
+        ->and(stripeCaptures())->toHaveCount(1)
+        ->and((int) stripeFinancePayment($pay)->captured_minor)->toBe(12500);
+});
+
+it('ignores a payment_intent.succeeded that carries no aFina payment id', function () {
+    [$pay] = stripeFinancePay();
+
+    expect(stripeDeliver(stripeIntentSucceeded('evt_fake_i4', null))->outcome)->toBe('accepted')
+        ->and(stripeSettled())->toBe(['done'])
+        ->and(DB::table('afina_transactions')->count())->toBe(0)
+        ->and(stripeFinancePayment($pay)->status)->toBe('pending');
+});
+
+it('quarantines a payment_intent.succeeded whose payment id is not a payment of this connection', function () {
+    stripeFinancePay();
+    stripeDeliver(stripeIntentSucceeded('evt_fake_i5', '0192a4f0-0000-7000-8000-00000000dead'));
+
+    expect(stripeSettled())->toBe(['quarantined'])
+        ->and(DB::table('afina_finance_webhook_receipts')->value('last_error_code'))->toBe('unknown_payment')
+        ->and(DB::table('afina_transactions')->count())->toBe(0);
+});
+
 it('records one capture for a successful payment and ignores a re-sent event', function () {
     [$pay, $cs] = stripeFinancePay();
     $body = stripeSessionEvent('evt_fake_1', 'checkout.session.completed', $cs, $pay);
@@ -104,9 +159,10 @@ it('dedups one capture delivered under different event ids and event types', fun
         expect(stripeDeliver(stripeSessionEvent($id, $type, $cs, $pay))->outcome)->toBe('accepted');
     }
     // A PaymentIntent event for the same payment adds no second fact.
-    stripeDeliver(stripeEvent('evt_fake_x4', 'payment_intent.succeeded', ['id' => 'pi_3FakeIntent1', 'object' => 'payment_intent', 'amount' => 12500, 'currency' => 'eur', 'metadata' => ['afina_payment_id' => $pay]]));
+    stripeDeliver(stripeIntentSucceeded('evt_fake_x4', $pay));
 
     expect(DB::table('afina_finance_webhook_receipts')->count())->toBe(4)
+        ->and(stripeSettled())->toBe(['done'])
         ->and(DB::table('afina_transactions')->count())->toBe(1)
         ->and(stripeCaptures())->toHaveCount(1)
         ->and((int) stripeFinancePayment($pay)->captured_minor)->toBe(12500);
@@ -213,6 +269,15 @@ it('normalizes a verified notification into a capture keyed by the PaymentIntent
         ->and($fact->remotePaymentId)->toBe('cs_test_N1')->and($fact->paymentRef)->toBe('ref-1')
         ->and($fact->money->amount_minor)->toBe(5000)->and($fact->money->currency)->toBe('JPY')
         ->and($fact->occurredAt)->toBe('2026-12-06T09:59:00.000Z');
+
+    $intent = new VerifiedNotification('evt_fake_n2', 'payment_intent.succeeded', 'test', '', VerifiedNotification::hashBody('y'), [
+        'payment_intent' => 'pi_3N1', 'payment_ref' => 'ref-1', 'amount' => 5000, 'currency' => 'jpy', 'created' => 1796551140,
+    ]);
+    $same = (new StripeProvider())->normalize($intent)->facts[0];
+
+    expect($same->providerFactId)->toBe($fact->providerFactId)
+        ->and($same->remotePaymentId)->toBe('pi_3N1')->and($same->paymentRef)->toBe('ref-1')
+        ->and($same->money->amount_minor)->toBe(5000);
 });
 
 it('reads amounts back from Stripe units, zero-decimal included', function () {
