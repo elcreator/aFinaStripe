@@ -31,4 +31,21 @@ final class StripeAmount
 
         return $money->amount_minor;
     }
+
+    /** Inverse of toStripe() for amounts read from a verified payload; null when not exact. */
+    public static function fromStripe(int $amount, string $currency): ?Money
+    {
+        $currency = strtoupper($currency);
+        $exponent = CurrencyTable::exponent($currency);
+
+        if ($exponent === null || $amount <= 0) {
+            return null;
+        }
+
+        if ($exponent === 0 && in_array($currency, self::STRIPE_TWO_DECIMAL, true)) {
+            return $amount % 100 === 0 ? new Money(intdiv($amount, 100), $currency) : null;
+        }
+
+        return new Money($amount, $currency);
+    }
 }
