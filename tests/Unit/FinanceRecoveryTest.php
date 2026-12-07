@@ -137,3 +137,23 @@ it('sends a create proven absent 30 hours later again, under the same Stripe ide
         ->and($this->http->requests[2]['method'])->toBe('post')
         ->and($this->http->header(2, 'Idempotency-Key'))->toBe($this->http->header(0, 'Idempotency-Key'));
 });
+
+it('searches up to the window of the latest attempt after a create was sent again', function () {
+    $this->http->timeout();
+    $lost = stripeFinanceInitiate();
+    $first = Carbon::now()->getTimestamp();
+
+    // 30 hours later nothing is found, so the create goes out again and times out too.
+    Carbon::setTestNow(Carbon::now()->addHours(30));
+    $second = Carbon::now()->getTimestamp();
+    $this->http->reply(['object' => 'list', 'has_more' => false, 'data' => []])->timeout();
+    expect(stripeFinanceInitiate()->status)->toBe('unknown');
+
+    Carbon::setTestNow(Carbon::now()->addHour());
+    $this->http->reply(['object' => 'list', 'has_more' => false, 'data' => [stripeOpenedSession($lost->paymentId)]]);
+    $retry = stripeFinanceInitiate();
+
+    expect($retry->status)->toBe('pending')
+        ->and($retry->operation->recovered)->toBeTrue()
+        ->and($this->http->requests[3]['params']['created'])->toBe(['gte' => $first - 60, 'lte' => $second + 360]);
+});

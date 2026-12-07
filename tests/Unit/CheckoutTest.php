@@ -452,3 +452,31 @@ it('takes the time and attempt from the operation context; after a second attemp
         ->and($later->kind)->toBe(Recovery::ABSENT)
         ->and($http->requests[1]['params']['created'])->toBe(['gte' => $createdAt->getTimestamp() - 60]);
 });
+
+it('ends the window and the in-flight guard at the latest dispatch, keeping the record time as the start', function (int $attempt, int $sentAgo, string $kind) {
+    $request = stripeRequest();
+    $createdAt = stripeOperationTime(30 * 3600);
+    $sentAt = Carbon::now()->subSeconds($sentAgo)->toDateTimeImmutable();
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([]));
+
+    $outcome = (new StripeProvider($http))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY, $createdAt, $attempt, $sentAt);
+
+    expect($outcome->kind)->toBe($kind)
+        ->and($http->requests[0]['params']['created'])->toBe(['gte' => $createdAt->getTimestamp() - 60, 'lte' => $sentAt->getTimestamp() + 360]);
+})->with([
+    'second attempt sent an hour ago' => [2, 3600, Recovery::ABSENT],
+    'second attempt sent 30 s ago' => [2, 30, Recovery::INCONCLUSIVE],
+    'first attempt sent late, 30 s ago' => [1, 30, Recovery::INCONCLUSIVE],
+]);
+
+it('takes the last dispatch time from the operation context', function () {
+    $request = stripeRequest();
+    $createdAt = stripeOperationTime(30 * 3600);
+    $sentAt = Carbon::now()->subHours(2)->toDateTimeImmutable();
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([]));
+
+    $outcome = (new StripeProvider($http))->recovery($request)(new OperationContext('op-1', STRIPE_OP_KEY, 3, stripeOperation($request), $createdAt, $sentAt));
+
+    expect($outcome->kind)->toBe(Recovery::ABSENT)
+        ->and($http->requests[0]['params']['created']['lte'])->toBe($sentAt->getTimestamp() + 360);
+});

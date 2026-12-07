@@ -11,6 +11,7 @@ use Elcreator\aFina\Finance\Data\ScopedCredentials;
 use Elcreator\aFina\Finance\Data\VerifiedNotification;
 use Elcreator\aFina\Finance\Data\WebhookRequest;
 use Elcreator\aFina\Finance\ProviderRegistry;
+use Elcreator\aFina\Finance\Refunds\PaymentRefunder;
 use Elcreator\aFina\Finance\Refunds\RefundRefusedException;
 use Elcreator\aFina\Finance\Refunds\RefundStatus;
 use Elcreator\aFinaStripe\StripeProvider;
@@ -27,12 +28,17 @@ afterEach(function () {
     Carbon::setTestNow();
 });
 
-/** A RefundRequest built by hand, for provider-level checks that bypass the kernel. */
+/**
+ * A RefundRequest built by hand, for provider-level checks that bypass the kernel. `created` and
+ * `dispatched` are the operation's times in seconds before now (null: unknown); by default it was
+ * recorded and sent 20 minutes ago, so its window is over.
+ */
 function stripeRefundRequest(array $over = []): RefundRequest
 {
     $connection = stripeFinanceConnectionFor($over['connection_env'] ?? 'test');
     $env = $over['env'] ?? 'test';
     $secret = $over['secret'] ?? STRIPE_FAKE_SECRET_KEY;
+    $ago = static fn (?int $seconds) => $seconds === null ? null : Carbon::now()->subSeconds($seconds)->toDateTimeImmutable();
 
     return new RefundRequest(
         '0192a4f0-7c1e-7d3a-9b1e-3f5c2a1d4e99',
@@ -46,6 +52,8 @@ function stripeRefundRequest(array $over = []): RefundRequest
         new Money($over['amount'] ?? 4000, 'EUR'),
         $over['reason'] ?? '',
         new ScopedCredentials(static fn () => ['secret_key' => $secret]),
+        $ago(array_key_exists('created', $over) ? $over['created'] : 1200),
+        $ago(array_key_exists('dispatched', $over) ? $over['dispatched'] : 1200),
     );
 }
 
@@ -250,12 +258,31 @@ it('resolves an unknown refund by findRefund() when Stripe has it, without a sec
     'pending' => ['pending', RefundStatus::PENDING],
 ]);
 
-it('keeps an unknown refund reserved when every page lacks it but the kernel gives no operation time', function () {
+it('fails an unknown refund as not received once its window is over and every page lacks it', function () {
     [$pay] = stripeRefundCaptured();
     $this->http->timeout();
     $lost = stripeRefund($pay, 12500);
 
     Carbon::setTestNow(Carbon::now()->addMinutes(20));
+    $this->http->reply(stripeRefundList([], false));
+    $retry = stripeRefund($pay, 12500);
+
+    expect($retry->refundId)->toBe($lost->refundId)
+        ->and($retry->status)->toBe(RefundStatus::FAILED)
+        ->and($retry->errorCode)->toBe(PaymentRefunder::NOT_RECEIVED)
+        ->and(stripeRefundPosts($this->http))->toHaveCount(1);
+
+    // The reservation is released for a new request.
+    $this->http->replyUsing(fn () => stripeRefundFor($this->http, ['id' => 're_3FakeNew1']));
+    expect(stripeRefund($pay, 12500, 'refund/813/2')->status)->toBe(RefundStatus::CONFIRMED);
+});
+
+it('keeps an unknown refund reserved while its POST may still run at Stripe', function () {
+    [$pay] = stripeRefundCaptured();
+    $this->http->timeout();
+    $lost = stripeRefund($pay, 12500);
+
+    Carbon::setTestNow(Carbon::now()->addSeconds(30));
     $this->http->reply(stripeRefundList([], false));
     $retry = stripeRefund($pay, 12500);
 
@@ -269,11 +296,10 @@ it('keeps an unknown refund reserved when every page lacks it but the kernel giv
     expect(stripeRefundPosts($this->http))->toHaveCount(1);
 });
 
-it('answers null from findRefund() only for a complete empty list once the refund\'s window is over', function (?int $ago, bool $absent) {
+it('answers null from findRefund() only for a complete empty list once the refund\'s window is over', function (?int $created, ?int $dispatched, bool $absent) {
     $this->http->reply(stripeRefundList([], false));
-    $createdAt = $ago === null ? null : Carbon::now()->subSeconds($ago)->toDateTimeImmutable();
 
-    $found = (new StripeProvider($this->http))->findRefund(stripeRefundRequest(), $createdAt);
+    $found = (new StripeProvider($this->http))->findRefund(stripeRefundRequest(['created' => $created, 'dispatched' => $dispatched]));
 
     expect($found === null)->toBe($absent)
         ->and($this->http->requests[0]['params'])->toBe(['payment_intent' => 'pi_3FakeRefund813', 'limit' => 100]);
@@ -282,17 +308,22 @@ it('answers null from findRefund() only for a complete empty list once the refun
         expect($found->status)->toBe(OutcomeStatus::UNKNOWN);
     }
 })->with([
-    'operation 30 s ago: the POST may still run at Stripe' => [30, false],
-    'at the window end' => [360, false],
-    'operation 20 min ago' => [1200, true],
-    'operation time unknown' => [null, false],
+    'sent 30 s ago: the POST may still run at Stripe' => [30, 30, false],
+    'at the window end' => [360, 360, false],
+    'just after it' => [361, 361, true],
+    'sent 20 min ago' => [1200, 1200, true],
+    'recorded 20 min ago, sent again 30 s ago' => [1200, 30, false],
+    'recorded 20 min ago, dispatch time unknown' => [1200, null, true],
+    'recorded 30 s ago, dispatch time unknown' => [30, null, false],
+    'only the dispatch time, 20 min ago' => [null, 1200, true],
+    'both times unknown' => [null, null, false],
 ]);
 
 it('returns a refund findRefund() finds even while its window is open', function () {
-    $request = stripeRefundRequest();
+    $request = stripeRefundRequest(['created' => 30, 'dispatched' => 30]);
     $this->http->reply(stripeRefundList([stripeRefundObject(['id' => 're_3FakeYoung1', 'metadata' => ['afina_refund' => $request->refundId, 'afina_payment' => $request->paymentId]])]));
 
-    $found = (new StripeProvider($this->http))->findRefund($request, Carbon::now()->subSeconds(30)->toDateTimeImmutable());
+    $found = (new StripeProvider($this->http))->findRefund($request);
 
     expect($found->status)->toBe(OutcomeStatus::CONFIRMED)
         ->and($found->providerRefundId)->toBe('re_3FakeYoung1');
@@ -301,7 +332,7 @@ it('returns a refund findRefund() finds even while its window is open', function
 it('counts the refund window from the configured lease', function () {
     $this->http->reply(stripeRefundList([], false));
 
-    $found = (new StripeProvider($this->http, 900))->findRefund(stripeRefundRequest(), Carbon::now()->subMinutes(15)->toDateTimeImmutable());
+    $found = (new StripeProvider($this->http, 900))->findRefund(stripeRefundRequest(['created' => 900, 'dispatched' => 900]));
 
     expect($found?->status)->toBe(OutcomeStatus::UNKNOWN);
 });

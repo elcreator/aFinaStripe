@@ -48,9 +48,9 @@ arrives days later. While the debit is processing:
 
 If the request that opens a Checkout Session times out, aFina keeps the payment `unknown` and
 asks the provider later what became of it. The provider lists Checkout Sessions created from
-the time aFina recorded the operation (minus 60 s for clock differences) to the end of its
-dispatch window (the operation lease plus 60 s), and matches the payment and operation in their
-metadata. The session is found at any age, even after Stripe pruned the idempotency key, so a
+the time aFina recorded the operation (minus 60 s for clock differences) to the end of the
+dispatch window of its latest attempt (the time aFina last sent it, plus the operation lease and
+60 s), and matches the payment and operation in their metadata. The session is found at any age, even after Stripe pruned the idempotency key, so a
 late recovery never opens a second session for a payment that was already paid or is still
 processing. The window ends at aFina's `operations.lease_seconds` setting, which the provider
 reads too.
@@ -61,7 +61,9 @@ reads too.
 - Otherwise the payment stays `unknown` and the lookup runs again later: while the create may
   still reach Stripe, when more than 500 sessions fall in the window, on an error, and when the
   operation time is unknown (an older aFina). In that last case the provider scans the last
-  24 hours and still adopts a session it finds there.
+  24 hours and still adopts a session it finds there. With an aFina that records the record time
+  but not the send time, the window is counted from the record time, and after a second attempt
+  the scan runs up to now.
 
 ## Webhook events
 
@@ -119,13 +121,13 @@ the captured amount.
   reserved. It is never sent again under the same key. Instead, aFina's retry or
   `afina:finance:recover` lists the PaymentIntent's refunds (`GET /v1/refunds?payment_intent=…`)
   and matches `metadata[afina_refund]`. Stripe may prune idempotency keys after 24 hours, so the
-  lookup does not depend on the key. An empty answer proves that Stripe never got the refund
-  only when every page was read without a match and the refund's operation is older than its
-  dispatch window: aFina's operation lease plus a 60 s clock margin (360 s with the default lease
-  of 300 s). Before that the request may still be running at Stripe. The lookup needs the
-  operation's time for this, and aFina does not pass it to the refund lookup yet, so for now an
-  empty answer keeps the refund `unknown` and reserved instead of failing it as `not_received`.
-  An error, a malformed page or more than 1000 refunds on one payment also keeps it unknown.
+  lookup does not depend on the key. The refund is failed as `not_received`, and the reservation
+  released, only when every page was read without a match and the dispatch window is over. The
+  window is aFina's operation lease plus a 60 s clock margin (360 s with the default lease of
+  300 s), counted from when aFina last sent the refund, or from when it recorded the operation if
+  the send time is unknown. Before that the request may still be running at Stripe. An error, a
+  malformed page, more than 1000 refunds on one payment, or no operation time at all keeps it
+  unknown.
 - A refund that succeeded and later fails (`refund.failed`) is quarantined for reconciliation.
   It is not reversed automatically.
 - A refund made in the Stripe Dashboard has no aFina metadata. When its event arrives, the
