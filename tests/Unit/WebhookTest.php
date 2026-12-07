@@ -28,7 +28,7 @@ function stripeSettled(): array
     return DB::table('afina_finance_webhook_receipts')->pluck('status')->unique()->values()->all();
 }
 
-/** A recorded-shape payment_intent.succeeded; the session copied afina_payment_id onto the PaymentIntent. */
+/** A synthetic, documented-shape payment_intent.succeeded; the session copied afina_payment_id onto the PaymentIntent. */
 function stripeIntentSucceeded(string $eventId, ?string $paymentUuid, array $over = []): string
 {
     return stripeEvent($eventId, 'payment_intent.succeeded', $over + [

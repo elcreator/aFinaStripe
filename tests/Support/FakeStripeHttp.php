@@ -3,7 +3,7 @@
 use Stripe\Exception\ApiConnectionException;
 use Stripe\HttpClient\ClientInterface;
 
-/** Offline Stripe HTTP client: replays queued recorded-shape responses and records every request. */
+/** Offline Stripe HTTP client: replays queued synthetic, documented-shape responses and records every request. */
 class FakeStripeHttp implements ClientInterface
 {
     /** @var list<array{method: string, url: string, headers: list<string>, params: array}> */
