@@ -39,3 +39,5 @@ function stripeBoot(): Container
 
     return $container;
 }
+
+require __DIR__ . '/Support/FakeStripeHttp.php';
