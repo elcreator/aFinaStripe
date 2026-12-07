@@ -101,18 +101,24 @@ it('records one capture for a successful payment and ignores a re-sent event', f
         ->and($event['amount_minor'])->toBe(12500)->and($event['currency'])->toBe('EUR');
 });
 
-it('records no money for a declined payment or an expired session', function () {
+it('records no money for a declined card or an expired session, and fails the payment only on expiry', function () {
     [$pay, $cs] = stripeFinancePay();
 
-    $r = [
-        stripeDeliver(stripeEvent('evt_fake_d1', 'payment_intent.payment_failed', ['id' => 'pi_3FakeIntent1', 'object' => 'payment_intent', 'last_payment_error' => ['code' => 'card_declined']])),
-        stripeDeliver(stripeSessionEvent('evt_fake_d2', 'checkout.session.expired', $cs, $pay, ['status' => 'expired', 'payment_status' => 'unpaid', 'payment_intent' => null])),
-    ];
+    $declined = stripeDeliver(stripeEvent('evt_fake_d1', 'payment_intent.payment_failed', ['id' => 'pi_3FakeIntent1', 'object' => 'payment_intent',
+        'status' => 'requires_payment_method', 'payment_method_types' => ['card'], 'last_payment_error' => ['code' => 'card_declined', 'decline_code' => 'insufficient_funds'],
+        'metadata' => ['afina_payment_id' => $pay, 'afina_operation' => 'f' . str_repeat('0', 31)]]));
 
-    expect(array_map(static fn ($x) => $x->status, $r))->toBe([200, 200])
+    // A declined card leaves the Checkout Session open for another card.
+    expect($declined->status)->toBe(200)
+        ->and(stripeFinancePayment($pay)->status)->toBe('pending');
+
+    $expired = stripeDeliver(stripeSessionEvent('evt_fake_d2', 'checkout.session.expired', $cs, $pay, ['status' => 'expired', 'payment_status' => 'unpaid', 'payment_intent' => null]));
+
+    expect($expired->status)->toBe(200)
         ->and(DB::table('afina_transactions')->count())->toBe(0)
         ->and(stripeCaptures())->toBe([])
-        ->and(stripeFinancePayment($pay)->status)->toBe('pending')
+        ->and(stripeFinancePayment($pay)->status)->toBe('failed')
+        ->and(DB::table('afina_events')->where('event_type', 'PaymentFailed')->count())->toBe(1)
         ->and(stripeSettled())->toBe(['done']);
 });
 
