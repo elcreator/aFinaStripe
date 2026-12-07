@@ -9,7 +9,7 @@ class FakeStripeHttp implements ClientInterface
     /** @var list<array{method: string, url: string, headers: list<string>, params: array}> */
     public array $requests = [];
 
-    /** @var list<array{int, array}|\Throwable> */
+    /** @var list<array{int, array}|\Throwable|\Closure> */
     private array $queue = [];
 
     public function reply(array $body, int $status = 200): self
@@ -17,6 +17,19 @@ class FakeStripeHttp implements ClientInterface
         $this->queue[] = [$status, $body];
 
         return $this;
+    }
+
+    /** A response built while the request is in flight, e.g. to deliver a webhook before Stripe answers. */
+    public function replyUsing(\Closure $body, int $status = 200): self
+    {
+        $this->queue[] = static fn () => [$status, $body()];
+
+        return $this;
+    }
+
+    public function pending(): int
+    {
+        return count($this->queue);
     }
 
     /** A network failure after the request was sent, as cURL reports a timeout. */
@@ -34,6 +47,10 @@ class FakeStripeHttp implements ClientInterface
 
         if ($next instanceof \Throwable) {
             throw $next;
+        }
+
+        if ($next instanceof \Closure) {
+            $next = $next();
         }
 
         return [json_encode($next[1]), $next[0], []];

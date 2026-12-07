@@ -38,18 +38,19 @@ it('registers when the registry was already resolved, and only once', function (
     expect($registry->has('stripe'))->toBeTrue()->and($registry->all())->toHaveCount(1);
 });
 
-it('declares create and webhooks only, no capture, refund, cancel or authorize', function () {
+it('declares create, webhooks and refunds, no capture, cancel or authorize', function () {
     $manifest = StripeProvider::manifestDefinition();
 
-    expect($manifest->capabilities)->toBe([ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS])
+    expect($manifest->capabilities)->toBe([ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS, ProviderManifest::CAPABILITY_REFUND])
         ->and($manifest->has('capture'))->toBeFalse()
-        ->and($manifest->has('refund'))->toBeFalse()
+        ->and($manifest->has('refund'))->toBeTrue()
+        ->and($manifest->limits[ProviderManifest::LIMIT_PARTIAL_REFUND])->toBeTrue()
         ->and($manifest->has('cancel'))->toBeFalse()
         ->and($manifest->has('authorize'))->toBeFalse()
         ->and($manifest->webhookAuth)->toBe('signature')
         ->and($manifest->apiVersions)->toBe([StripeApi::API_VERSION]);
 
-    expect(array_intersect(['authorize', 'capture', 'cancel', 'refund'], get_class_methods(StripeProvider::class)))->toBe([]);
+    expect(array_intersect(['authorize', 'capture', 'cancel'], get_class_methods(StripeProvider::class)))->toBe([]);
 });
 
 it('declares the connection schema with encrypted secrets', function () {
