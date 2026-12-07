@@ -1,0 +1,43 @@
+{
+  "name": "elcreator/afinastripe",
+  "description": "aFinaStripe — Stripe payment provider for the aFina Finance layer on Evolution CMS.",
+  "type": "evolutioncms-plugin",
+  "keywords": ["evo", "evocms", "evolution-cms", "stripe", "payments", "webhooks"],
+  "license": "GPL-3.0-or-later",
+  "require": {
+    "php": "^8.3",
+    "ext-json": "*",
+    "evolution-cms/evolution": "^3.5.9",
+    "elcreator/afina": "@dev",
+    "stripe/stripe-php": "^23.1"
+  },
+  "require-dev": {
+    "pestphp/pest": "^4.0"
+  },
+  "repositories": [
+    {
+      "type": "path",
+      "url": "../aFina"
+    }
+  ],
+  "autoload": {
+    "psr-4": {
+      "Elcreator\\aFinaStripe\\": "src/"
+    }
+  },
+  "scripts": {
+    "test": "pest --no-coverage"
+  },
+  "extra": {
+    "laravel": {
+      "providers": [
+        "Elcreator\\aFinaStripe\\aFinaStripeServiceProvider"
+      ]
+    }
+  },
+  "config": {
+    "allow-plugins": {
+      "pestphp/pest-plugin": true
+    }
+  }
+}
