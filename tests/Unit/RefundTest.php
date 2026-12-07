@@ -584,6 +584,42 @@ it('refuses a refund at the provider level on a livemode, account or capture mis
     'no secret' => [['secret' => ''], 'missing_credentials'],
 ]);
 
+it('asks Stripe to retry a Dashboard refund event while the connection holds a key of the other mode', function () {
+    [$pay, $pi] = stripeRefundCaptured();
+    $connection = stripeFinanceConnectionFor('test');
+    $repo = $this->app->make(ConnectionRepository::class);
+    $connection = $repo->replaceCredentials($connection->id(), $connection->credentialsRevision(), ['secret_key' => 'sk_live_fake_0123456789abcdef', 'webhook_secret' => STRIPE_FAKE_WEBHOOK_SECRET . '_test']);
+    $before = count($this->http->requests);
+    $body = stripeRefundEvent('evt_fake_re_wrongkey', 'refund.created', stripeRefundObject(['id' => 're_3FakeDashKey', 'payment_intent' => $pi, 'amount' => 2500]));
+
+    $refused = stripeDeliver($body);
+    $receipts = DB::table('afina_finance_webhook_receipts')->count();
+    $requests = count($this->http->requests);
+
+    // Once the key is fixed, Stripe's retry links and records the refund.
+    $repo->replaceCredentials($connection->id(), $connection->credentialsRevision(), ['secret_key' => STRIPE_FAKE_SECRET_KEY, 'webhook_secret' => STRIPE_FAKE_WEBHOOK_SECRET . '_test']);
+    $this->http->reply(['id' => $pi, 'object' => 'payment_intent', 'livemode' => false, 'status' => 'succeeded', 'metadata' => ['afina_payment_id' => $pay]]);
+    $retried = stripeDeliver($body);
+
+    expect($refused->status)->toBe(503)
+        ->and($receipts)->toBe(1) // only the capture's
+        ->and($requests)->toBe($before)
+        ->and($retried->outcome)->toBe('accepted')
+        ->and(stripeRefundJournal())->toHaveCount(1)
+        ->and(stripeRefundJournal()[0]->provider_fact_id)->toBe('re_3FakeDashKey');
+});
+
+it('quarantines a live Dashboard refund event delivered to the test connection without reading its PaymentIntent', function () {
+    [, $pi] = stripeRefundCaptured();
+    $before = count($this->http->requests);
+
+    $response = stripeDeliver(stripeRefundEvent('evt_fake_re_live_dash', 'refund.created', stripeRefundObject(['payment_intent' => $pi]), ['livemode' => true]));
+
+    expect($response->outcome)->toBe('quarantined')
+        ->and(count($this->http->requests))->toBe($before)
+        ->and(stripeRefundJournal())->toBe([]);
+});
+
 it('quarantines a live refund event delivered to the test connection', function () {
     [$pay, $pi] = stripeRefundCaptured();
     $refund = stripeRefundObject(['payment_intent' => $pi, 'metadata' => ['afina_refund' => '0192a4f0-7c1e-7d3a-9b1e-3f5c2a1d4e99', 'afina_payment' => $pay]]);

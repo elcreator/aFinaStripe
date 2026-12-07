@@ -441,16 +441,37 @@ it('stays inconclusive when the window holds more sessions than the page cap', f
 it('takes the time and attempt from the operation context; after a second attempt it scans up to now', function () {
     $request = stripeRequest();
     $createdAt = stripeOperationTime(30 * 3600);
-    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([]))->reply(stripeSessionsPage([]));
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([]))->reply(stripeSessionsPage([]))->reply(stripeSessionsPage([stripeOwnSession()]));
     $recover = (new StripeProvider($http))->recovery($request);
 
     $first = $recover(new OperationContext('op-1', STRIPE_OP_KEY, 1, stripeOperation($request), $createdAt));
     $later = $recover(new OperationContext('op-1', STRIPE_OP_KEY, 2, stripeOperation($request), $createdAt));
+    $found = $recover(new OperationContext('op-1', STRIPE_OP_KEY, 2, stripeOperation($request), $createdAt));
 
+    // Without the last dispatch time the second attempt may have been sent a moment ago.
     expect($first->kind)->toBe(Recovery::ABSENT)
         ->and($http->requests[0]['params']['created'])->toBe(['gte' => $createdAt->getTimestamp() - 60, 'lte' => $createdAt->getTimestamp() + 360])
-        ->and($later->kind)->toBe(Recovery::ABSENT)
-        ->and($http->requests[1]['params']['created'])->toBe(['gte' => $createdAt->getTimestamp() - 60]);
+        ->and($later->kind)->toBe(Recovery::INCONCLUSIVE)
+        ->and($http->requests[1]['params']['created'])->toBe(['gte' => $createdAt->getTimestamp() - 60])
+        ->and($found->kind)->toBe(Recovery::FOUND);
+});
+
+it('recovers with an operation context of a runner older than the operation times', function () {
+    $request = stripeRequest();
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([]));
+    // Leaves createdAt and lastDispatchedAt unset, as on a context class that does not declare them.
+    $op = (new ReflectionClass(OperationContext::class))->newInstanceWithoutConstructor();
+    (function (OperationRequest $operation) {
+        $this->operationId = 'op-1';
+        $this->idempotencyKey = STRIPE_OP_KEY;
+        $this->attempt = 1;
+        $this->request = $operation;
+    })->call($op, stripeOperation($request));
+
+    $outcome = (new StripeProvider($http))->recovery($request)($op);
+
+    expect($outcome->kind)->toBe(Recovery::INCONCLUSIVE)
+        ->and($http->requests[0]['params']['created'])->toBe(['gte' => Carbon::now()->getTimestamp() - 86400]);
 });
 
 it('ends the window and the in-flight guard at the latest dispatch, keeping the record time as the start', function (int $attempt, int $sentAgo, string $kind) {

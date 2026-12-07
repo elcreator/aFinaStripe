@@ -191,7 +191,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      */
     public function recovery(PaymentRequest $request): \Closure
     {
-        return fn (OperationContext $op): Recovery => $this->recoverCreate($request->credentials, $request->paymentId, $op->idempotencyKey, $op->createdAt, $op->attempt, $op->lastDispatchedAt);
+        return fn (OperationContext $op): Recovery => $this->recoverCreate($request->credentials, $request->paymentId, $op->idempotencyKey, $op->createdAt ?? null, $op->attempt, $op->lastDispatchedAt ?? null);
     }
 
     /**
@@ -201,7 +201,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      * without a record time (an old runner) it scans the last 24 hours and a miss stays inconclusive.
      *
      * @param int $attempt attempts made so far; used only without $lastDispatchedAt: after the first,
-     *                     a later attempt may have been sent outside the first window, so the scan runs up to now
+     *                     a later attempt may have been sent at any time since, so the scan runs up to now
+     *                     and a miss stays inconclusive
      * @param \DateTimeImmutable|null $lastDispatchedAt when the latest attempt was handed to create(); null: count from $createdAt
      */
     public function recoverCreate(ScopedCredentials $credentials, string $paymentId, string $operationKey, ?\DateTimeImmutable $createdAt = null, int $attempt = 1, ?\DateTimeImmutable $lastDispatchedAt = null): Recovery
@@ -238,7 +239,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 }
 
                 if (!$list->has_more || $last === null) {
-                    return $this->windowOver($sentAt, $now)
+                    return ($lastDispatchedAt !== null || $attempt <= 1) && $this->windowOver($sentAt, $now)
                         ? Recovery::absent()
                         : Recovery::inconclusive($createdAt === null ? 'The operation time is unknown, so a miss proves nothing.' : 'The create may still be in flight.');
                 }
@@ -368,7 +369,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 $hasMore = $list->has_more ?? null;
 
                 if ($hasMore === false) {
-                    $sentAt = $request->operationLastDispatchedAt ?? $request->operationCreatedAt;
+                    $sentAt = $request->operationLastDispatchedAt ?? $request->operationCreatedAt ?? null;
 
                     return $this->windowOver($sentAt, Carbon::now()->getTimestamp()) ? null : RefundResult::unknown();
                 }
@@ -519,7 +520,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      * A refund made in the Stripe Dashboard has no aFina metadata, but its PaymentIntent has the
      * payment uuid (afina_payment_id, set through Checkout), so it is read once to link the refund.
      * A missing PaymentIntent, or one without that metadata (another integration), stays unlinked
-     * and yields no fact. Any other read failure throws, so the kernel answers 503 and Stripe retries.
+     * and yields no fact. Any other read failure, or a secret key of the connection's other mode,
+     * throws, so the kernel answers 503 and Stripe retries until it can be linked.
      */
     private function withIntentRef(array $data, WebhookRequest $request, bool $livemode): array
     {
@@ -535,9 +537,13 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             throw new \RuntimeException('The secret key is not available to link a Dashboard refund.');
         }
 
-        // The other mode's key cannot see it; the kernel quarantines such an event as a mismatch anyway.
         if (($m[1] === 'live') !== $livemode) {
-            return $data;
+            // An event of the other mode is quarantined by the kernel as a mismatch anyway.
+            if ($request->connection->environment() !== ($livemode ? 'live' : 'test')) {
+                return $data;
+            }
+
+            throw new \RuntimeException('The secret key is of the other mode than the connection, so a Dashboard refund cannot be linked.');
         }
 
         try {
