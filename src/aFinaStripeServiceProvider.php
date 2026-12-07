@@ -22,6 +22,14 @@ class aFinaStripeServiceProvider extends ServiceProvider
             }
         };
 
+        // Recovery windows follow the kernel runner's lease, so they read the same setting.
+        if (!$this->app->bound(StripeProvider::class)) {
+            $this->app->bind(StripeProvider::class, static fn ($app) => new StripeProvider(
+                null,
+                (int) $app['config']->get('cms.settings.aFina.operations.lease_seconds', StripeProvider::DEFAULT_LEASE_SECONDS),
+            ));
+        }
+
         if ($this->app->resolved(ProviderRegistry::class)) {
             $register($this->app->make(ProviderRegistry::class));
         } else {

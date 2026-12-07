@@ -2,6 +2,7 @@
 
 namespace Elcreator\aFinaStripe;
 
+use Carbon\Carbon;
 use Elcreator\aFina\Connections\ConnectionInterface;
 use Elcreator\aFina\Events\Money;
 use Elcreator\aFina\Finance\Contracts\PaymentProviderInterface;
@@ -52,8 +53,20 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     /** Secret connection fields; the kernel encrypts them and never shows them back. */
     public const SECRET_FIELDS = ['secret_key', 'webhook_secret'];
 
-    /** Most pages of recent sessions recovery scans before giving up as inconclusive. */
+    /** Most pages of sessions recovery scans before giving up as inconclusive. */
     private const RECOVERY_PAGES = 5;
+
+    /** The kernel's default operation lease (aFina `operations.lease_seconds`). */
+    public const DEFAULT_LEASE_SECONDS = 300;
+
+    /** Seconds allowed for clock skew between this server and Stripe; also covers stored times reading back a second early. */
+    private const CLOCK_MARGIN = 60;
+
+    /** The SDK's HTTP timeout: a request may reach Stripe this long after it was started. */
+    private const HTTP_TIMEOUT = 80;
+
+    /** Lookback when the operation's record time is unknown; such a scan can never prove absence. */
+    private const LEGACY_LOOKBACK = 86400;
 
     /** Seconds a signed timestamp may differ from now (Stripe's default window). */
     private const SIGNATURE_TOLERANCE = 300;
@@ -97,8 +110,11 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
     private const UUID = '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/D';
 
-    /** @param ClientInterface|null $http test seam; null uses the SDK's cURL client */
-    public function __construct(private ?ClientInterface $http = null)
+    /**
+     * @param ClientInterface|null $http test seam; null uses the SDK's cURL client
+     * @param int $leaseSeconds the kernel runner's operation lease: how long after its record time an attempt may still be sent
+     */
+    public function __construct(private ?ClientInterface $http = null, private int $leaseSeconds = self::DEFAULT_LEASE_SECONDS)
     {
     }
 
@@ -175,16 +191,38 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      */
     public function recovery(PaymentRequest $request): \Closure
     {
-        return fn (OperationContext $op): Recovery => $this->recoverCreate($request->credentials, $request->paymentId, $op->idempotencyKey);
+        return fn (OperationContext $op): Recovery => $this->recoverCreate($request->credentials, $request->paymentId, $op->idempotencyKey, $op->createdAt ?? null, $op->attempt, $op->lastDispatchedAt ?? null);
     }
 
-    public function recoverCreate(ScopedCredentials $credentials, string $paymentId, string $operationKey): Recovery
+    /**
+     * Searches the sessions created from the operation's record time (less a clock margin) to the
+     * end of the dispatch window of its latest attempt, so a session is found at any age, also after
+     * Stripe pruned the idempotency key. ABSENT only when the whole window was read and is over;
+     * without a record time (an old runner) it scans the last 24 hours and a miss stays inconclusive.
+     *
+     * @param int $attempt attempts made so far; used only without $lastDispatchedAt: after the first,
+     *                     a later attempt may have been sent at any time since, so the scan runs up to now
+     *                     and a miss stays inconclusive
+     * @param \DateTimeImmutable|null $lastDispatchedAt when the latest attempt was handed to create(); null: count from $createdAt
+     */
+    public function recoverCreate(ScopedCredentials $credentials, string $paymentId, string $operationKey, ?\DateTimeImmutable $createdAt = null, int $attempt = 1, ?\DateTimeImmutable $lastDispatchedAt = null): Recovery
     {
         $secret = (string) $credentials->get('secret_key');
 
         try {
             $client = $this->client($secret);
-            $params = ['limit' => 100, 'created' => ['gte' => time() - 86400]];
+            $now = Carbon::now()->getTimestamp();
+            $created = $createdAt === null
+                ? ['gte' => $now - self::LEGACY_LOOKBACK]
+                : ['gte' => $createdAt->getTimestamp() - self::CLOCK_MARGIN];
+
+            $sentAt = $createdAt === null ? null : ($lastDispatchedAt ?? $createdAt);
+
+            if ($sentAt !== null && ($lastDispatchedAt !== null || $attempt <= 1)) {
+                $created['lte'] = $this->windowEnd($sentAt);
+            }
+
+            $params = ['limit' => 100, 'created' => $created];
             $hash = self::operationHash($operationKey);
 
             for ($page = 0; $page < self::RECOVERY_PAGES; $page++) {
@@ -201,13 +239,15 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 }
 
                 if (!$list->has_more || $last === null) {
-                    return Recovery::absent();
+                    return ($lastDispatchedAt !== null || $attempt <= 1) && $this->windowOver($sentAt, $now)
+                        ? Recovery::absent()
+                        : Recovery::inconclusive($createdAt === null ? 'The operation time is unknown, so a miss proves nothing.' : 'The create may still be in flight.');
                 }
 
                 $params['starting_after'] = $last->id;
             }
 
-            return Recovery::inconclusive('Too many recent sessions to scan.');
+            return Recovery::inconclusive('Too many sessions to scan.');
         } catch (\Throwable $e) {
             return Recovery::inconclusive(SecretMask::scrub($e->getMessage(), [$secret]));
         }
@@ -290,8 +330,11 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     /**
      * Lists every refund of the capture's PaymentIntent and matches metadata afina_refund, so it
      * never depends on the idempotency key, which Stripe may prune after 24 hours. The list API is
-     * read-after-write consistent (search is not, so it is not used). Null only when every page was
-     * read without a match; an error, a malformed page or the page cap is UNKNOWN.
+     * read-after-write consistent (search is not, so it is not used) and is not filtered by time.
+     * Null only when every page was read without a match and the refund's dispatch window, counted
+     * from the operation's last dispatch (else its record time), is over: before that the POST may
+     * still be running at Stripe. An error, a malformed page, the page cap or an unknown operation
+     * time is UNKNOWN.
      */
     public function findRefund(RefundRequest $request): ?RefundResult
     {
@@ -326,7 +369,9 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 $hasMore = $list->has_more ?? null;
 
                 if ($hasMore === false) {
-                    return null;
+                    $sentAt = $request->operationLastDispatchedAt ?? $request->operationCreatedAt ?? null;
+
+                    return $this->windowOver($sentAt, Carbon::now()->getTimestamp()) ? null : RefundResult::unknown();
                 }
 
                 if ($hasMore !== true || !is_string($last)) {
@@ -340,6 +385,18 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         } catch (\Throwable) {
             return RefundResult::unknown();
         }
+    }
+
+    /** Last second at which Stripe may record an attempt sent at $sentAt within the operation's lease. */
+    private function windowEnd(\DateTimeImmutable $sentAt): int
+    {
+        return $sentAt->getTimestamp() + max($this->leaseSeconds, self::HTTP_TIMEOUT) + self::CLOCK_MARGIN;
+    }
+
+    /** Whether a lookup that found nothing proves Stripe never got the request: its window is known and over. */
+    private function windowOver(?\DateTimeImmutable $sentAt, int $now): bool
+    {
+        return $sentAt !== null && $now > $this->windowEnd($sentAt);
     }
 
     /** @return string|null a rejection code when a refund cannot be sent (or looked up) with this key at all */
@@ -463,7 +520,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      * A refund made in the Stripe Dashboard has no aFina metadata, but its PaymentIntent has the
      * payment uuid (afina_payment_id, set through Checkout), so it is read once to link the refund.
      * A missing PaymentIntent, or one without that metadata (another integration), stays unlinked
-     * and yields no fact. Any other read failure throws, so the kernel answers 503 and Stripe retries.
+     * and yields no fact. Any other read failure, or a secret key of the connection's other mode,
+     * throws, so the kernel answers 503 and Stripe retries until it can be linked.
      */
     private function withIntentRef(array $data, WebhookRequest $request, bool $livemode): array
     {
@@ -479,9 +537,13 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             throw new \RuntimeException('The secret key is not available to link a Dashboard refund.');
         }
 
-        // The other mode's key cannot see it; the kernel quarantines such an event as a mismatch anyway.
         if (($m[1] === 'live') !== $livemode) {
-            return $data;
+            // An event of the other mode is quarantined by the kernel as a mismatch anyway.
+            if ($request->connection->environment() !== ($livemode ? 'live' : 'test')) {
+                return $data;
+            }
+
+            throw new \RuntimeException('The secret key is of the other mode than the connection, so a Dashboard refund cannot be linked.');
         }
 
         try {

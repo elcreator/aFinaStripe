@@ -12,6 +12,7 @@ use Elcreator\aFina\Finance\Data\VerifiedNotification;
 use Elcreator\aFina\Finance\Data\WebhookRequest;
 use Elcreator\aFina\Finance\ProviderRegistry;
 use Elcreator\aFina\Finance\Refunds\PaymentRefunder;
+use Elcreator\aFina\Finance\Refunds\RefundRefusedException;
 use Elcreator\aFina\Finance\Refunds\RefundStatus;
 use Elcreator\aFinaStripe\StripeProvider;
 use Illuminate\Support\Facades\DB;
@@ -27,12 +28,17 @@ afterEach(function () {
     Carbon::setTestNow();
 });
 
-/** A RefundRequest built by hand, for provider-level checks that bypass the kernel. */
+/**
+ * A RefundRequest built by hand, for provider-level checks that bypass the kernel. `created` and
+ * `dispatched` are the operation's times in seconds before now (null: unknown); by default it was
+ * recorded and sent 20 minutes ago, so its window is over.
+ */
 function stripeRefundRequest(array $over = []): RefundRequest
 {
     $connection = stripeFinanceConnectionFor($over['connection_env'] ?? 'test');
     $env = $over['env'] ?? 'test';
     $secret = $over['secret'] ?? STRIPE_FAKE_SECRET_KEY;
+    $ago = static fn (?int $seconds) => $seconds === null ? null : Carbon::now()->subSeconds($seconds)->toDateTimeImmutable();
 
     return new RefundRequest(
         '0192a4f0-7c1e-7d3a-9b1e-3f5c2a1d4e99',
@@ -46,6 +52,8 @@ function stripeRefundRequest(array $over = []): RefundRequest
         new Money($over['amount'] ?? 4000, 'EUR'),
         $over['reason'] ?? '',
         new ScopedCredentials(static fn () => ['secret_key' => $secret]),
+        $ago(array_key_exists('created', $over) ? $over['created'] : 1200),
+        $ago(array_key_exists('dispatched', $over) ? $over['dispatched'] : 1200),
     );
 }
 
@@ -250,11 +258,12 @@ it('resolves an unknown refund by findRefund() when Stripe has it, without a sec
     'pending' => ['pending', RefundStatus::PENDING],
 ]);
 
-it('fails an unknown refund as not received when every page of the PaymentIntent\'s refunds lacks it', function () {
-    [$pay, $pi] = stripeRefundCaptured();
+it('fails an unknown refund as not received once its window is over and every page lacks it', function () {
+    [$pay] = stripeRefundCaptured();
     $this->http->timeout();
     $lost = stripeRefund($pay, 12500);
 
+    Carbon::setTestNow(Carbon::now()->addMinutes(20));
     $this->http->reply(stripeRefundList([], false));
     $retry = stripeRefund($pay, 12500);
 
@@ -266,6 +275,66 @@ it('fails an unknown refund as not received when every page of the PaymentIntent
     // The reservation is released for a new request.
     $this->http->replyUsing(fn () => stripeRefundFor($this->http, ['id' => 're_3FakeNew1']));
     expect(stripeRefund($pay, 12500, 'refund/813/2')->status)->toBe(RefundStatus::CONFIRMED);
+});
+
+it('keeps an unknown refund reserved while its POST may still run at Stripe', function () {
+    [$pay] = stripeRefundCaptured();
+    $this->http->timeout();
+    $lost = stripeRefund($pay, 12500);
+
+    Carbon::setTestNow(Carbon::now()->addSeconds(30));
+    $this->http->reply(stripeRefundList([], false));
+    $retry = stripeRefund($pay, 12500);
+
+    expect($retry->refundId)->toBe($lost->refundId)
+        ->and($retry->status)->toBe(RefundStatus::UNKNOWN)
+        ->and(stripeRefundPosts($this->http))->toHaveCount(1);
+
+    // Still reserved: a new request cannot return the same money a second time.
+    expect(fn () => stripeRefund($pay, 12500, 'refund/813/2'))
+        ->toThrow(RefundRefusedException::class, RefundRefusedException::EXCEEDS_REFUNDABLE);
+    expect(stripeRefundPosts($this->http))->toHaveCount(1);
+});
+
+it('answers null from findRefund() only for a complete empty list once the refund\'s window is over', function (?int $created, ?int $dispatched, bool $absent) {
+    $this->http->reply(stripeRefundList([], false));
+
+    $found = (new StripeProvider($this->http))->findRefund(stripeRefundRequest(['created' => $created, 'dispatched' => $dispatched]));
+
+    expect($found === null)->toBe($absent)
+        ->and($this->http->requests[0]['params'])->toBe(['payment_intent' => 'pi_3FakeRefund813', 'limit' => 100]);
+
+    if (!$absent) {
+        expect($found->status)->toBe(OutcomeStatus::UNKNOWN);
+    }
+})->with([
+    'sent 30 s ago: the POST may still run at Stripe' => [30, 30, false],
+    'at the window end' => [360, 360, false],
+    'just after it' => [361, 361, true],
+    'sent 20 min ago' => [1200, 1200, true],
+    'recorded 20 min ago, sent again 30 s ago' => [1200, 30, false],
+    'recorded 20 min ago, dispatch time unknown' => [1200, null, true],
+    'recorded 30 s ago, dispatch time unknown' => [30, null, false],
+    'only the dispatch time, 20 min ago' => [null, 1200, true],
+    'both times unknown' => [null, null, false],
+]);
+
+it('returns a refund findRefund() finds even while its window is open', function () {
+    $request = stripeRefundRequest(['created' => 30, 'dispatched' => 30]);
+    $this->http->reply(stripeRefundList([stripeRefundObject(['id' => 're_3FakeYoung1', 'metadata' => ['afina_refund' => $request->refundId, 'afina_payment' => $request->paymentId]])]));
+
+    $found = (new StripeProvider($this->http))->findRefund($request);
+
+    expect($found->status)->toBe(OutcomeStatus::CONFIRMED)
+        ->and($found->providerRefundId)->toBe('re_3FakeYoung1');
+});
+
+it('counts the refund window from the configured lease', function () {
+    $this->http->reply(stripeRefundList([], false));
+
+    $found = (new StripeProvider($this->http, 900))->findRefund(stripeRefundRequest(['created' => 900, 'dispatched' => 900]));
+
+    expect($found?->status)->toBe(OutcomeStatus::UNKNOWN);
 });
 
 it('pages through the refunds list before deciding', function () {
@@ -514,6 +583,42 @@ it('refuses a refund at the provider level on a livemode, account or capture mis
     'not a PaymentIntent' => [['capture' => 'ch_3FakeCharge1'], 'capture_not_refundable'],
     'no secret' => [['secret' => ''], 'missing_credentials'],
 ]);
+
+it('asks Stripe to retry a Dashboard refund event while the connection holds a key of the other mode', function () {
+    [$pay, $pi] = stripeRefundCaptured();
+    $connection = stripeFinanceConnectionFor('test');
+    $repo = $this->app->make(ConnectionRepository::class);
+    $connection = $repo->replaceCredentials($connection->id(), $connection->credentialsRevision(), ['secret_key' => 'sk_live_fake_0123456789abcdef', 'webhook_secret' => STRIPE_FAKE_WEBHOOK_SECRET . '_test']);
+    $before = count($this->http->requests);
+    $body = stripeRefundEvent('evt_fake_re_wrongkey', 'refund.created', stripeRefundObject(['id' => 're_3FakeDashKey', 'payment_intent' => $pi, 'amount' => 2500]));
+
+    $refused = stripeDeliver($body);
+    $receipts = DB::table('afina_finance_webhook_receipts')->count();
+    $requests = count($this->http->requests);
+
+    // Once the key is fixed, Stripe's retry links and records the refund.
+    $repo->replaceCredentials($connection->id(), $connection->credentialsRevision(), ['secret_key' => STRIPE_FAKE_SECRET_KEY, 'webhook_secret' => STRIPE_FAKE_WEBHOOK_SECRET . '_test']);
+    $this->http->reply(['id' => $pi, 'object' => 'payment_intent', 'livemode' => false, 'status' => 'succeeded', 'metadata' => ['afina_payment_id' => $pay]]);
+    $retried = stripeDeliver($body);
+
+    expect($refused->status)->toBe(503)
+        ->and($receipts)->toBe(1) // only the capture's
+        ->and($requests)->toBe($before)
+        ->and($retried->outcome)->toBe('accepted')
+        ->and(stripeRefundJournal())->toHaveCount(1)
+        ->and(stripeRefundJournal()[0]->provider_fact_id)->toBe('re_3FakeDashKey');
+});
+
+it('quarantines a live Dashboard refund event delivered to the test connection without reading its PaymentIntent', function () {
+    [, $pi] = stripeRefundCaptured();
+    $before = count($this->http->requests);
+
+    $response = stripeDeliver(stripeRefundEvent('evt_fake_re_live_dash', 'refund.created', stripeRefundObject(['payment_intent' => $pi]), ['livemode' => true]));
+
+    expect($response->outcome)->toBe('quarantined')
+        ->and(count($this->http->requests))->toBe($before)
+        ->and(stripeRefundJournal())->toBe([]);
+});
 
 it('quarantines a live refund event delivered to the test connection', function () {
     [$pay, $pi] = stripeRefundCaptured();

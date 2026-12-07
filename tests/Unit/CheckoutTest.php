@@ -1,5 +1,6 @@
 <?php
 
+use Carbon\Carbon;
 use Elcreator\aFina\Connections\ConnectionInterface;
 use Elcreator\aFina\Events\Money;
 use Elcreator\aFina\Finance\Data\ExecutionContext;
@@ -20,6 +21,10 @@ use Elcreator\aFinaStripe\StripeProvider;
 
 const STRIPE_PAYMENT_ID = '0192a4f0-7c1e-7d3a-9b1e-3f5c2a1d4e02';
 const STRIPE_OP_KEY = 'afina.payment.create:conn:abc123';
+
+afterEach(function () {
+    Carbon::setTestNow();
+});
 
 function stripeRequest(array $over = []): PaymentRequest
 {
@@ -303,7 +308,7 @@ it('turns a timeout into UNKNOWN, then recovery adopts the existing session with
 it('recovers as absent when no session matches, so the kernel may retry with the same Stripe key', function () {
     $request = stripeRequest();
     $http = (new FakeStripeHttp())->reply(['object' => 'list', 'has_more' => false, 'data' => [stripeSession()]]);
-    $outcome = (new StripeProvider($http))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY);
+    $outcome = (new StripeProvider($http))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY, stripeOperationTime(3600));
 
     expect($outcome->kind)->toBe(Recovery::ABSENT);
 });
@@ -312,13 +317,14 @@ it('recovery follows pagination and stays inconclusive on errors without leaking
     $request = stripeRequest();
     $page = fn (bool $more) => ['object' => 'list', 'has_more' => $more, 'data' => [stripeSession(['id' => 'cs_test_p' . (int) $more])]];
     $http = (new FakeStripeHttp())->reply($page(true))->reply($page(false));
-    $outcome = (new StripeProvider($http))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY);
+    $outcome = (new StripeProvider($http))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY, stripeOperationTime(3600));
 
     expect($outcome->kind)->toBe(Recovery::ABSENT)
-        ->and($http->requests[1]['params']['starting_after'])->toBe('cs_test_p1');
+        ->and($http->requests[1]['params']['starting_after'])->toBe('cs_test_p1')
+        ->and($http->requests[1]['params']['created'])->toBe($http->requests[0]['params']['created']);
 
     $failing = (new FakeStripeHttp())->timeout('timed out ' . STRIPE_FAKE_SECRET_KEY);
-    $outcome = (new StripeProvider($failing))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY);
+    $outcome = (new StripeProvider($failing))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY, stripeOperationTime(3600));
 
     expect($outcome->kind)->toBe(Recovery::INCONCLUSIVE)->and($outcome->reason)->not->toContain(STRIPE_FAKE_SECRET_KEY);
 });
@@ -335,4 +341,163 @@ it('a rejected create fails the operation and a retry replays it without calling
 
     expect($first->state)->toBe(OperationState::FAILED)->and($again->state)->toBe(OperationState::FAILED)
         ->and($http->requests)->toHaveCount(1);
+});
+
+// Recovery window: counted from the operation's record time, not from now
+
+/** OperationContext::$createdAt of an operation recorded $ago seconds before the frozen now. */
+function stripeOperationTime(int $ago): DateTimeImmutable
+{
+    Carbon::setTestNow(Carbon::now());
+
+    return Carbon::now()->subSeconds($ago)->toDateTimeImmutable();
+}
+
+function stripeSessionsPage(array $sessions, bool $more = false): array
+{
+    return ['object' => 'list', 'has_more' => $more, 'data' => $sessions];
+}
+
+function stripeOwnSession(): array
+{
+    return stripeSession(['id' => 'cs_test_Own1', 'metadata' => [
+        'afina_payment_id' => STRIPE_PAYMENT_ID,
+        'afina_operation' => substr(hash('sha256', STRIPE_OP_KEY), 0, 32),
+    ]]);
+}
+
+it('finds the session of an operation recorded 30 hours ago, searching from the operation time', function () {
+    $request = stripeRequest();
+    $createdAt = stripeOperationTime(30 * 3600);
+    $at = $createdAt->getTimestamp();
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([stripeSession(), stripeOwnSession()]));
+
+    $outcome = (new StripeProvider($http))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY, $createdAt);
+
+    expect($outcome->kind)->toBe(Recovery::FOUND)
+        ->and($outcome->result['remote_payment_id'])->toBe('cs_test_Own1')
+        ->and($http->requests)->toHaveCount(1)
+        // Lease 300 s plus 60 s of clock margin on both sides.
+        ->and($http->requests[0]['params']['created'])->toBe(['gte' => $at - 60, 'lte' => $at + 360]);
+});
+
+it('ends the window after the configured lease, never before the HTTP timeout', function (int $lease, int $end) {
+    $request = stripeRequest();
+    $createdAt = stripeOperationTime(3600);
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([]));
+
+    $outcome = (new StripeProvider($http, $lease))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY, $createdAt);
+
+    expect($outcome->kind)->toBe(Recovery::ABSENT)
+        ->and($http->requests[0]['params']['created']['lte'])->toBe($createdAt->getTimestamp() + $end);
+})->with([
+    'lease 900 s' => [900, 960],
+    'lease 10 s' => [10, 140],
+]);
+
+it('is inconclusive, never absent, without the operation time, but still finds a matching session', function () {
+    $request = stripeRequest();
+    stripeOperationTime(0);
+    $now = Carbon::now()->getTimestamp();
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([stripeSession()]))->reply(stripeSessionsPage([stripeOwnSession()]));
+    $provider = new StripeProvider($http);
+
+    $miss = $provider->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY);
+    $hit = $provider->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY);
+
+    expect($miss->kind)->toBe(Recovery::INCONCLUSIVE)
+        ->and($hit->kind)->toBe(Recovery::FOUND)
+        ->and($http->requests[0]['params']['created'])->toBe(['gte' => $now - 86400]);
+});
+
+it('is inconclusive while the create may still reach Stripe, absent once its window is over', function (int $ago, string $kind) {
+    $request = stripeRequest();
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([]));
+
+    $outcome = (new StripeProvider($http))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY, stripeOperationTime($ago));
+
+    expect($outcome->kind)->toBe($kind);
+})->with([
+    '30 s ago' => [30, Recovery::INCONCLUSIVE],
+    'at the window end' => [360, Recovery::INCONCLUSIVE],
+    'just after it' => [361, Recovery::ABSENT],
+    '30 h ago' => [30 * 3600, Recovery::ABSENT],
+]);
+
+it('stays inconclusive when the window holds more sessions than the page cap', function () {
+    $request = stripeRequest();
+    $http = new FakeStripeHttp();
+
+    for ($i = 0; $i < 5; $i++) {
+        $http->reply(stripeSessionsPage([stripeSession(['id' => 'cs_test_many' . $i])], true));
+    }
+
+    $outcome = (new StripeProvider($http))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY, stripeOperationTime(3600));
+
+    expect($outcome->kind)->toBe(Recovery::INCONCLUSIVE)
+        ->and($http->requests)->toHaveCount(5);
+});
+
+it('takes the time and attempt from the operation context; after a second attempt it scans up to now', function () {
+    $request = stripeRequest();
+    $createdAt = stripeOperationTime(30 * 3600);
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([]))->reply(stripeSessionsPage([]))->reply(stripeSessionsPage([stripeOwnSession()]));
+    $recover = (new StripeProvider($http))->recovery($request);
+
+    $first = $recover(new OperationContext('op-1', STRIPE_OP_KEY, 1, stripeOperation($request), $createdAt));
+    $later = $recover(new OperationContext('op-1', STRIPE_OP_KEY, 2, stripeOperation($request), $createdAt));
+    $found = $recover(new OperationContext('op-1', STRIPE_OP_KEY, 2, stripeOperation($request), $createdAt));
+
+    // Without the last dispatch time the second attempt may have been sent a moment ago.
+    expect($first->kind)->toBe(Recovery::ABSENT)
+        ->and($http->requests[0]['params']['created'])->toBe(['gte' => $createdAt->getTimestamp() - 60, 'lte' => $createdAt->getTimestamp() + 360])
+        ->and($later->kind)->toBe(Recovery::INCONCLUSIVE)
+        ->and($http->requests[1]['params']['created'])->toBe(['gte' => $createdAt->getTimestamp() - 60])
+        ->and($found->kind)->toBe(Recovery::FOUND);
+});
+
+it('recovers with an operation context of a runner older than the operation times', function () {
+    $request = stripeRequest();
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([]));
+    // Leaves createdAt and lastDispatchedAt unset, as on a context class that does not declare them.
+    $op = (new ReflectionClass(OperationContext::class))->newInstanceWithoutConstructor();
+    (function (OperationRequest $operation) {
+        $this->operationId = 'op-1';
+        $this->idempotencyKey = STRIPE_OP_KEY;
+        $this->attempt = 1;
+        $this->request = $operation;
+    })->call($op, stripeOperation($request));
+
+    $outcome = (new StripeProvider($http))->recovery($request)($op);
+
+    expect($outcome->kind)->toBe(Recovery::INCONCLUSIVE)
+        ->and($http->requests[0]['params']['created'])->toBe(['gte' => Carbon::now()->getTimestamp() - 86400]);
+});
+
+it('ends the window and the in-flight guard at the latest dispatch, keeping the record time as the start', function (int $attempt, int $sentAgo, string $kind) {
+    $request = stripeRequest();
+    $createdAt = stripeOperationTime(30 * 3600);
+    $sentAt = Carbon::now()->subSeconds($sentAgo)->toDateTimeImmutable();
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([]));
+
+    $outcome = (new StripeProvider($http))->recoverCreate($request->credentials, STRIPE_PAYMENT_ID, STRIPE_OP_KEY, $createdAt, $attempt, $sentAt);
+
+    expect($outcome->kind)->toBe($kind)
+        ->and($http->requests[0]['params']['created'])->toBe(['gte' => $createdAt->getTimestamp() - 60, 'lte' => $sentAt->getTimestamp() + 360]);
+})->with([
+    'second attempt sent an hour ago' => [2, 3600, Recovery::ABSENT],
+    'second attempt sent 30 s ago' => [2, 30, Recovery::INCONCLUSIVE],
+    'first attempt sent late, 30 s ago' => [1, 30, Recovery::INCONCLUSIVE],
+]);
+
+it('takes the last dispatch time from the operation context', function () {
+    $request = stripeRequest();
+    $createdAt = stripeOperationTime(30 * 3600);
+    $sentAt = Carbon::now()->subHours(2)->toDateTimeImmutable();
+    $http = (new FakeStripeHttp())->reply(stripeSessionsPage([]));
+
+    $outcome = (new StripeProvider($http))->recovery($request)(new OperationContext('op-1', STRIPE_OP_KEY, 3, stripeOperation($request), $createdAt, $sentAt));
+
+    expect($outcome->kind)->toBe(Recovery::ABSENT)
+        ->and($http->requests[0]['params']['created']['lte'])->toBe($sentAt->getTimestamp() + 360);
 });
