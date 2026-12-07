@@ -37,13 +37,14 @@ function stripeRequest(array $over = []): PaymentRequest
         'key' => STRIPE_OP_KEY,
         'secret' => STRIPE_FAKE_SECRET_KEY,
         'env' => 'test',
+        'method' => 'card',
         'metadata' => ['success_url' => 'https://shop.example/ok', 'cancel_url' => 'https://shop.example/cancel'],
     ];
 
     return new PaymentRequest(
         STRIPE_PAYMENT_ID, $connection,
         new ExecutionContext($v['env'], $connection->id(), 'acct_fake', STRIPE_PAYMENT_ID),
-        'op-1', $v['key'], $v['money'], 'shop', 'order', 'ORD-1001', 'final', 'card',
+        'op-1', $v['key'], $v['money'], 'shop', 'order', 'ORD-1001', 'final', $v['method'],
         new ScopedCredentials(static fn () => $v['secret'] === null ? [] : ['secret_key' => $v['secret']]),
         $v['metadata'],
     );
@@ -67,12 +68,23 @@ it('creates a hosted Checkout Session and returns the redirect', function () {
         ->and($params['success_url'])->toBe('https://shop.example/ok');
 });
 
-it('limits Checkout to cards with the parameter the pinned API version accepts', function () {
+it('limits Checkout to the method code with the parameter the pinned API version accepts', function (string $method, array $types) {
     $http = (new FakeStripeHttp())->reply(stripeSession());
-    (new StripeProvider($http))->create(stripeRequest());
+    $result = (new StripeProvider($http))->create(stripeRequest(['method' => $method]));
 
-    expect($http->requests[0]['params'])->not->toHaveKey('payment_method_types')
-        ->and($http->requests[0]['params']['allowed_payment_method_types'])->toBe(['card']);
+    expect($result->status)->toBe(OutcomeStatus::PENDING)
+        ->and($http->requests[0]['params'])->not->toHaveKey('payment_method_types')
+        ->and($http->requests[0]['params']['allowed_payment_method_types'])->toBe($types);
+})->with([
+    'card' => ['card', ['card']],
+    'sepa debit' => ['sepa_debit', ['sepa_debit']],
+    'unspecified is card' => ['', ['card']],
+]);
+
+it('offers card and SEPA Direct Debit, SEPA in euro only', function () {
+    expect(StripeProvider::manifestDefinition()->paymentMethods)->toBe(['card', 'sepa_debit'])
+        ->and(StripeProvider::METHODS['sepa_debit'])->toBe(['EUR'])
+        ->and(StripeProvider::METHODS['card'])->toBe([]);
 });
 
 it('sends test keys to AFINA_STRIPE_API_BASE and never live keys', function (string $env, string $secret, string $host) {
@@ -149,6 +161,8 @@ it('rejects without calling Stripe when the request cannot be sent', function (a
     'no return urls' => [['metadata' => []], 'invalid_return_url'],
     'live needs https' => [['env' => 'live', 'secret' => 'sk_live_fake_0123456789', 'metadata' => ['success_url' => 'http://a.test/', 'cancel_url' => 'http://a.test/']], 'invalid_return_url'],
     'unrepresentable amount' => [['money' => new Money(1231, 'KWD')], 'amount_not_representable'],
+    'sepa debit outside euro' => [['method' => 'sepa_debit', 'money' => new Money(1999, 'USD')], 'currency_not_supported'],
+    'unknown method' => [['method' => 'paypal'], 'method_not_supported'],
 ]);
 
 it('maps Stripe errors to outcomes: 4xx rejected, 5xx and timeouts unknown', function () {

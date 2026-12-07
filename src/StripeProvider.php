@@ -34,9 +34,10 @@ use Stripe\StripeClient;
 use Stripe\WebhookSignature;
 
 /**
- * Stripe provider. create() opens a hosted Checkout Session (full redirect, card data
- * never touches this server); query() and recovery() read it back. Webhook handling
- * is verified and normalized here. Money facts come only from verified webhooks.
+ * Stripe provider. create() opens a hosted Checkout Session for one method code, card or
+ * sepa_debit (full redirect, card and bank data never touch this server); query() and
+ * recovery() read it back. Webhook handling is verified and normalized here. Money facts
+ * come only from verified webhooks.
  */
 final class StripeProvider implements PaymentProviderInterface, WebhookPaymentProvider, RecoversCreate
 {
@@ -51,10 +52,19 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     /** Seconds a signed timestamp may differ from now (Stripe's default window). */
     private const SIGNATURE_TOLERANCE = 300;
 
+    /** Method codes this provider opens, with the currencies each accepts (empty: any). */
+    public const METHODS = [
+        'card' => [],
+        'sepa_debit' => ['EUR'],
+    ];
+
     private const SESSION_EVENTS = [
         'checkout.session.completed',
         'checkout.session.async_payment_succeeded',
+        'checkout.session.async_payment_failed',
     ];
+
+    private const ASYNC_FAILED = 'checkout.session.async_payment_failed';
 
     private const INTENT_SUCCEEDED = 'payment_intent.succeeded';
 
@@ -83,7 +93,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 ['key' => 'account_id', 'type' => 'string', 'label' => 'aFinaStripe::global.field_account_id', 'required' => true, 'help' => 'aFinaStripe::global.help_account_id'],
                 ['key' => 'environment', 'type' => 'enum', 'label' => 'aFinaStripe::global.field_environment', 'required' => true, 'options' => ['test', 'live']],
             ],
-            paymentMethods: ['card'],
+            paymentMethods: array_keys(self::METHODS),
             // The kernel SDK offers create and webhooks only; query is a provider method for recovery.
             // No capture, refund or cancel in the MVP.
             capabilities: [ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS],
@@ -91,7 +101,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             sandbox: true,
             webhookAuth: 'signature',
             apiVersions: [StripeApi::API_VERSION],
-            documentation: ['https://docs.stripe.com/webhooks', 'https://docs.stripe.com/api/idempotent_requests'],
+            documentation: ['https://docs.stripe.com/webhooks', 'https://docs.stripe.com/api/idempotent_requests', 'https://docs.stripe.com/payments/sepa-debit'],
         );
     }
 
@@ -257,6 +267,10 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      * the session copied onto its PaymentIntent, so a lost session event does not lose the capture.
      * The fact identity is the PaymentIntent id on both paths, so they never yield two facts.
      * Other payment_intent.* and charge.* events (including refunds) yield no fact.
+     *
+     * Delayed methods (SEPA Direct Debit): checkout.session.completed with payment_status=unpaid
+     * is only PENDING; checkout.session.async_payment_succeeded captures. Finance has no failure
+     * fact kind, so async_payment_failed yields no fact: its verified receipt is the record.
      */
     public function normalize(VerifiedNotification $notification): ProviderFacts
     {
@@ -266,7 +280,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             return $this->intentCapture($d);
         }
 
-        if (!in_array($notification->eventType, self::SESSION_EVENTS, true) || !is_string($d['session'] ?? null)) {
+        if ($notification->eventType === self::ASYNC_FAILED || !in_array($notification->eventType, self::SESSION_EVENTS, true)
+            || !is_string($d['session'] ?? null)) {
             return ProviderFacts::none();
         }
 
@@ -274,6 +289,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             || in_array($d['payment_status'] ?? '', ['paid', 'no_payment_required'], true);
         $intent = $d['payment_intent'] ?? null;
         $ref = is_string($d['payment_ref'] ?? null) ? $d['payment_ref'] : null;
+        $method = self::methodOf($d);
         $at = gmdate('Y-m-d\TH:i:s.000\Z', (int) ($d['created'] ?? 0));
         $evidence = array_filter([
             'checkout_session' => $d['session'],
@@ -284,7 +300,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         if (!$paid) {
             // Delayed method: the session completed but money has not moved yet.
             return $notification->eventType === 'checkout.session.completed'
-                ? new ProviderFacts(new ProviderFact(FactKind::PENDING, $d['session'], $d['session'], $ref, null, $at, 'card', $evidence))
+                ? new ProviderFacts(new ProviderFact(FactKind::PENDING, $d['session'], $d['session'], $ref, null, $at, $method, $evidence))
                 : ProviderFacts::none();
         }
 
@@ -293,7 +309,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             return ProviderFacts::none();
         }
 
-        return new ProviderFacts(new ProviderFact(FactKind::CAPTURE, $intent, $d['session'], $ref, self::captured($d), $at, 'card', $evidence));
+        return new ProviderFacts(new ProviderFact(FactKind::CAPTURE, $intent, $d['session'], $ref, self::captured($d), $at, $method, $evidence));
     }
 
     /** Only a PaymentIntent carrying our payment id is ours: other integrations may share the account. */
@@ -308,7 +324,23 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
         $at = gmdate('Y-m-d\TH:i:s.000\Z', (int) ($d['created'] ?? 0));
 
-        return new ProviderFacts(new ProviderFact(FactKind::CAPTURE, $intent, $intent, $ref, self::captured($d), $at, 'card', ['payment_intent' => $intent]));
+        return new ProviderFacts(new ProviderFact(FactKind::CAPTURE, $intent, $intent, $ref, self::captured($d), $at, self::methodOf($d), ['payment_intent' => $intent]));
+    }
+
+    /** The method code Stripe reports when it is exactly one we offer; '' lets Finance keep the payment's own. */
+    private static function methodOf(array $d): string
+    {
+        $method = $d['method'] ?? '';
+
+        return is_string($method) && isset(self::METHODS[$method]) ? $method : '';
+    }
+
+    /** @return string|null the single payment method type of a Stripe object, if it names exactly one */
+    private static function singleMethod(array $object): ?string
+    {
+        $types = $object['allowed_payment_method_types'] ?? $object['payment_method_types'] ?? null;
+
+        return is_array($types) && count($types) === 1 && is_string($types[0] ?? null) ? $types[0] : null;
     }
 
     private static function captured(array $d): Money
@@ -329,6 +361,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 'payment_ref' => is_string($ref) ? $ref : null,
                 'amount' => is_int($object['amount_received'] ?? null) ? $object['amount_received'] : null,
                 'currency' => is_string($object['currency'] ?? null) ? $object['currency'] : null,
+                'method' => self::singleMethod($object),
                 'created' => $created,
             ], static fn ($v) => $v !== null);
         }
@@ -346,6 +379,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             'payment_status' => is_string($object['payment_status'] ?? null) ? $object['payment_status'] : null,
             'amount' => is_int($object['amount_total'] ?? null) ? $object['amount_total'] : null,
             'currency' => is_string($object['currency'] ?? null) ? $object['currency'] : null,
+            'method' => self::singleMethod($object),
             'created' => $created,
         ], static fn ($v) => $v !== null);
     }
@@ -408,7 +442,23 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             }
         }
 
+        $currencies = self::METHODS[self::methodCode($request)] ?? null;
+
+        if ($currencies === null) {
+            return 'method_not_supported';
+        }
+
+        if ($currencies !== [] && !in_array($request->money->currency, $currencies, true)) {
+            return 'currency_not_supported';
+        }
+
         return StripeAmount::toStripe($request->money) === null ? 'amount_not_representable' : null;
+    }
+
+    /** An unspecified method opens a card Checkout, as before method codes existed. */
+    private static function methodCode(PaymentRequest $request): string
+    {
+        return $request->methodCode === '' ? 'card' : $request->methodCode;
     }
 
     /** @return array<string, mixed> */
@@ -423,7 +473,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         return [
             'mode' => 'payment',
             // API 2026-09-30 and later: `payment_method_types` was removed from Checkout Session create.
-            'allowed_payment_method_types' => ['card'],
+            'allowed_payment_method_types' => [self::methodCode($request)],
             'client_reference_id' => $request->paymentId,
             'success_url' => $request->metadata['success_url'],
             'cancel_url' => $request->metadata['cancel_url'],

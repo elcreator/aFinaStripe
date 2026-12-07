@@ -8,6 +8,7 @@ use Elcreator\aFina\Events\EventPublisher;
 use Elcreator\aFina\Events\Money;
 use Elcreator\aFina\Events\SubscriptionRegistry;
 use Elcreator\aFina\Finance\Data\ExecutionContext;
+use Elcreator\aFina\Finance\Payments\InitiatedPayment;
 use Elcreator\aFina\Finance\Payments\PaymentInitiation;
 use Elcreator\aFina\Finance\Payments\PaymentInitiator;
 use Elcreator\aFina\Finance\ProviderRegistry;
@@ -67,21 +68,30 @@ function stripeFinanceConnectionFor(string $environment): Connection
 }
 
 /** Opens a payment through the real initiator; returns [payment uuid, Checkout Session id]. */
-function stripeFinancePay(string $order = '813', int $amount = 12500): array
+function stripeFinancePay(string $order = '813', int $amount = 12500, string $method = 'card'): array
 {
     static $n = 0;
     $session = 'cs_test_FakeSession' . ++$n;
-    $http = (new ReflectionProperty(StripeProvider::class, 'http'))->getValue(Container::getInstance()->make(StripeProvider::class));
-    $http->reply(stripeSession(['id' => $session, 'url' => 'https://checkout.stripe.com/c/pay/' . $session]));
+    stripeFinanceHttp()->reply(stripeSession(['id' => $session, 'url' => 'https://checkout.stripe.com/c/pay/' . $session]));
 
+    return [stripeFinanceOpen($order, $amount, $method)->paymentId, $session];
+}
+
+/** One initiate() call; the intent depends only on order and method, so a repeat is the same payment. */
+function stripeFinanceOpen(string $order, int $amount = 12500, string $method = 'card', string $currency = 'EUR'): InitiatedPayment
+{
     $connection = stripeFinanceConnectionFor('test');
     $context = new ExecutionContext('test', $connection->id(), $connection->accountKey(), STRIPE_FIN_CORRELATION, 'evo-web-user:42');
-    $paid = Container::getInstance()->make(PaymentInitiator::class)->initiate(new PaymentInitiation(
-        $context, new Money($amount, 'EUR'), 'scommerce', 'order', $order, 'checkout:' . $order . ':1', 'final', 'card',
+
+    return Container::getInstance()->make(PaymentInitiator::class)->initiate(new PaymentInitiation(
+        $context, new Money($amount, $currency), 'scommerce', 'order', $order, 'checkout:' . $order . ':' . $method, 'final', $method,
         ['success_url' => 'https://shop.example/ok', 'cancel_url' => 'https://shop.example/cancel'],
     ));
+}
 
-    return [$paid->paymentId, $session];
+function stripeFinanceHttp(): FakeStripeHttp
+{
+    return (new ReflectionProperty(StripeProvider::class, 'http'))->getValue(Container::getInstance()->make(StripeProvider::class));
 }
 
 function stripeFinancePayment(string $uuid): object
@@ -89,7 +99,10 @@ function stripeFinancePayment(string $uuid): object
     return DB::table('afina_payments')->where('uuid', $uuid)->first();
 }
 
-/** A recorded-shape Checkout Session event, with customer personal data present as Stripe sends it. */
+/**
+ * A synthetic Checkout Session event shaped after Stripe's documented Event and Checkout Session
+ * objects (not recorded from Stripe), with customer personal data present as Stripe sends it.
+ */
 function stripeSessionEvent(string $eventId, string $type, string $session, string $paymentUuid, array $over = [], array $top = []): string
 {
     $object = $over + [
@@ -104,6 +117,7 @@ function stripeSessionEvent(string $eventId, string $type, string $session, stri
     return stripeEvent($eventId, $type, $object, $top);
 }
 
+/** A synthetic event envelope shaped after Stripe's documented Event object. */
 function stripeEvent(string $eventId, string $type, array $object, array $top = []): string
 {
     return json_encode($top + [
