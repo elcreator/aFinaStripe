@@ -58,7 +58,7 @@ it('fails a pending payment on checkout.session.expired with one PaymentFailed, 
             'payment_id' => $pay, 'status' => 'failed', 'outcome' => 'expired', 'reason' => 'expired', 'provider' => 'stripe',
             'provider_ref' => 'expired:' . $cs, 'amount_minor' => 12500, 'currency' => 'EUR', 'failed_at' => '2026-12-06T09:59:00.000Z',
             'ledger_kind' => 'final', 'method_code' => 'card', 'environment' => 'test',
-            'allocations' => [['commerce_source' => 'scommerce', 'order_local_id' => '813']],
+            'allocations' => [['commerce_source' => 'scommerce', 'order_local_id' => '813']], 'fees' => [],
         ]])
         ->and(DB::table('afina_transactions')->count())->toBe(0);
 });
