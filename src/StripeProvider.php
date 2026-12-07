@@ -58,15 +58,23 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         'sepa_debit' => ['EUR'],
     ];
 
+    /** Methods whose PaymentIntent fails for good after the Checkout Session completed (debits that bounce). */
+    private const DELAYED_METHODS = ['sepa_debit'];
+
     private const SESSION_EVENTS = [
         'checkout.session.completed',
         'checkout.session.async_payment_succeeded',
         'checkout.session.async_payment_failed',
+        'checkout.session.expired',
     ];
 
     private const ASYNC_FAILED = 'checkout.session.async_payment_failed';
 
+    private const EXPIRED = 'checkout.session.expired';
+
     private const INTENT_SUCCEEDED = 'payment_intent.succeeded';
+
+    private const INTENT_FAILED = 'payment_intent.payment_failed';
 
     /** @param ClientInterface|null $http test seam; null uses the SDK's cURL client */
     public function __construct(private ?ClientInterface $http = null)
@@ -94,6 +102,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 ['key' => 'environment', 'type' => 'enum', 'label' => 'aFinaStripe::global.field_environment', 'required' => true, 'options' => ['test', 'live']],
             ],
             paymentMethods: array_keys(self::METHODS),
+            methodCurrencies: self::METHODS,
             // The kernel SDK offers create and webhooks only; query is a provider method for recovery.
             // No capture, refund or cancel in the MVP.
             capabilities: [ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS],
@@ -266,11 +275,16 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      * as the remote payment id, and from payment_intent.succeeded, linked by the afina_payment_id
      * the session copied onto its PaymentIntent, so a lost session event does not lose the capture.
      * The fact identity is the PaymentIntent id on both paths, so they never yield two facts.
-     * Other payment_intent.* and charge.* events (including refunds) yield no fact.
+     * Other payment_intent.* (except payment_failed below) and charge.* events, refunds included, yield no fact.
      *
      * Delayed methods (SEPA Direct Debit): checkout.session.completed with payment_status=unpaid
-     * is only PENDING; checkout.session.async_payment_succeeded captures. Finance has no failure
-     * fact kind, so async_payment_failed yields no fact: its verified receipt is the record.
+     * is only PENDING; checkout.session.async_payment_succeeded captures.
+     *
+     * Failures (Finance fails only a pending payment, once, and publishes PaymentFailed):
+     * checkout.session.async_payment_failed is FAILURE `failure:<session id>`, checkout.session.expired
+     * is EXPIRED `expired:<session id>`, and payment_intent.payment_failed is FAILURE
+     * `failure:<PaymentIntent id>` only for a delayed method. A declined card leaves the Checkout
+     * Session open for another try, so it is no failure; the session's expiry is.
      */
     public function normalize(VerifiedNotification $notification): ProviderFacts
     {
@@ -280,9 +294,24 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             return $this->intentCapture($d);
         }
 
-        if ($notification->eventType === self::ASYNC_FAILED || !in_array($notification->eventType, self::SESSION_EVENTS, true)
-            || !is_string($d['session'] ?? null)) {
+        if ($notification->eventType === self::INTENT_FAILED) {
+            return $this->intentFailure($d);
+        }
+
+        if (!in_array($notification->eventType, self::SESSION_EVENTS, true) || !is_string($d['session'] ?? null)) {
             return ProviderFacts::none();
+        }
+
+        if ($notification->eventType === self::ASYNC_FAILED || $notification->eventType === self::EXPIRED) {
+            $kind = $notification->eventType === self::EXPIRED ? FactKind::EXPIRED : FactKind::FAILURE;
+
+            return new ProviderFacts(new ProviderFact($kind, $kind->value . ':' . $d['session'], $d['session'],
+                is_string($d['payment_ref'] ?? null) ? $d['payment_ref'] : null, null,
+                gmdate('Y-m-d\TH:i:s.000\Z', (int) ($d['created'] ?? 0)), self::methodOf($d), array_filter([
+                    'checkout_session' => $d['session'],
+                    'payment_intent' => $d['payment_intent'] ?? null,
+                    'payment_status' => $d['payment_status'] ?? null,
+                ], static fn ($v) => $v !== null)));
         }
 
         $paid = $notification->eventType === 'checkout.session.async_payment_succeeded'
@@ -327,6 +356,39 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         return new ProviderFacts(new ProviderFact(FactKind::CAPTURE, $intent, $intent, $ref, self::captured($d), $at, self::methodOf($d), ['payment_intent' => $intent]));
     }
 
+    /** A failed PaymentIntent of ours whose method fails only for good; anything else (a card decline) is no fact. */
+    private function intentFailure(array $d): ProviderFacts
+    {
+        $intent = $d['payment_intent'] ?? null;
+        $ref = $d['payment_ref'] ?? null;
+        $method = self::methodOf($d);
+
+        if (!is_string($intent) || $intent === '' || !is_string($ref) || $ref === '' || !in_array($method, self::DELAYED_METHODS, true)) {
+            return ProviderFacts::none();
+        }
+
+        return new ProviderFacts(new ProviderFact(FactKind::FAILURE, 'failure:' . $intent, $intent, $ref, null,
+            gmdate('Y-m-d\TH:i:s.000\Z', (int) ($d['created'] ?? 0)), $method, ['payment_intent' => $intent], (string) ($d['reason'] ?? '')));
+    }
+
+    /** Stripe's machine code of a failed payment (decline_code, else code) when it is a valid reason. */
+    private static function reasonOf(mixed $error): ?string
+    {
+        if (!is_array($error)) {
+            return null;
+        }
+
+        foreach (['decline_code', 'code'] as $key) {
+            $code = $error[$key] ?? null;
+
+            if (is_string($code) && preg_match(ProviderFact::REASON, $code)) {
+                return $code;
+            }
+        }
+
+        return null;
+    }
+
     /** The method code Stripe reports when it is exactly one we offer; '' lets Finance keep the payment's own. */
     private static function methodOf(array $d): string
     {
@@ -353,15 +415,18 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     /** @return array<string, scalar|null> */
     private static function minimalData(string $type, array $object, int $created): array
     {
-        if ($type === self::INTENT_SUCCEEDED && is_string($object['id'] ?? null)) {
+        if (($type === self::INTENT_SUCCEEDED || $type === self::INTENT_FAILED) && is_string($object['id'] ?? null)) {
             $ref = $object['metadata']['afina_payment_id'] ?? null;
+            $failed = $type === self::INTENT_FAILED;
 
+            // Of last_payment_error only the code: its message and payment method carry the payer's details.
             return array_filter([
                 'payment_intent' => $object['id'],
                 'payment_ref' => is_string($ref) ? $ref : null,
-                'amount' => is_int($object['amount_received'] ?? null) ? $object['amount_received'] : null,
-                'currency' => is_string($object['currency'] ?? null) ? $object['currency'] : null,
+                'amount' => !$failed && is_int($object['amount_received'] ?? null) ? $object['amount_received'] : null,
+                'currency' => !$failed && is_string($object['currency'] ?? null) ? $object['currency'] : null,
                 'method' => self::singleMethod($object),
+                'reason' => $failed ? self::reasonOf($object['last_payment_error'] ?? null) : null,
                 'created' => $created,
             ], static fn ($v) => $v !== null);
         }
