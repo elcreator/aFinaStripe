@@ -89,3 +89,51 @@ it('fails the payment when the recovered session has already expired', function 
         ->and(DB::table('afina_operations')->value('state'))->toBe('failed')
         ->and(DB::table('afina_operations')->value('last_error'))->toBe('session_expired');
 });
+
+it('recovers a session opened 30 hours earlier, searching from the operation time, without a second create', function () {
+    $this->http->timeout();
+    $lost = stripeFinanceInitiate();
+    $at = Carbon::now()->getTimestamp();
+
+    Carbon::setTestNow(Carbon::now()->addHours(30));
+    $this->http->reply(['object' => 'list', 'has_more' => false, 'data' => [stripeOpenedSession($lost->paymentId)]]);
+    $retry = stripeFinanceInitiate();
+    $posts = array_values(array_filter($this->http->requests, static fn ($r) => $r['method'] === 'post'));
+
+    expect($retry->status)->toBe('pending')
+        ->and($retry->operation->recovered)->toBeTrue()
+        ->and(stripeFinancePayment($lost->paymentId)->remote_payment_id)->toBe('cs_test_Recovered1')
+        ->and($posts)->toHaveCount(1)
+        ->and($this->http->requests[1]['params']['created'])->toBe(['gte' => $at - 60, 'lte' => $at + 360]);
+});
+
+it('keeps a create that may still be in flight unknown instead of opening another session', function () {
+    $this->http->timeout();
+    $lost = stripeFinanceInitiate();
+
+    Carbon::setTestNow(Carbon::now()->addSeconds(30));
+    $this->http->reply(['object' => 'list', 'has_more' => false, 'data' => []]);
+    $retry = stripeFinanceInitiate();
+    $posts = array_values(array_filter($this->http->requests, static fn ($r) => $r['method'] === 'post'));
+
+    expect($retry->paymentId)->toBe($lost->paymentId)
+        ->and($retry->status)->toBe('unknown')
+        ->and($posts)->toHaveCount(1)
+        ->and(DB::table('afina_operations')->value('state'))->toBe('unknown');
+});
+
+it('sends a create proven absent 30 hours later again, under the same Stripe idempotency key', function () {
+    $this->http->timeout();
+    $lost = stripeFinanceInitiate();
+
+    Carbon::setTestNow(Carbon::now()->addHours(30));
+    $this->http->reply(['object' => 'list', 'has_more' => false, 'data' => []])
+        ->reply(stripeSession(['id' => 'cs_test_Second1', 'url' => 'https://checkout.stripe.com/c/pay/cs_test_Second1']));
+    $retry = stripeFinanceInitiate();
+
+    expect($retry->paymentId)->toBe($lost->paymentId)
+        ->and($retry->status)->toBe('pending')
+        ->and($this->http->requests)->toHaveCount(3)
+        ->and($this->http->requests[2]['method'])->toBe('post')
+        ->and($this->http->header(2, 'Idempotency-Key'))->toBe($this->http->header(0, 'Idempotency-Key'));
+});

@@ -11,7 +11,7 @@ use Elcreator\aFina\Finance\Data\ScopedCredentials;
 use Elcreator\aFina\Finance\Data\VerifiedNotification;
 use Elcreator\aFina\Finance\Data\WebhookRequest;
 use Elcreator\aFina\Finance\ProviderRegistry;
-use Elcreator\aFina\Finance\Refunds\PaymentRefunder;
+use Elcreator\aFina\Finance\Refunds\RefundRefusedException;
 use Elcreator\aFina\Finance\Refunds\RefundStatus;
 use Elcreator\aFinaStripe\StripeProvider;
 use Illuminate\Support\Facades\DB;
@@ -250,22 +250,60 @@ it('resolves an unknown refund by findRefund() when Stripe has it, without a sec
     'pending' => ['pending', RefundStatus::PENDING],
 ]);
 
-it('fails an unknown refund as not received when every page of the PaymentIntent\'s refunds lacks it', function () {
-    [$pay, $pi] = stripeRefundCaptured();
+it('keeps an unknown refund reserved when every page lacks it but the kernel gives no operation time', function () {
+    [$pay] = stripeRefundCaptured();
     $this->http->timeout();
     $lost = stripeRefund($pay, 12500);
 
+    Carbon::setTestNow(Carbon::now()->addMinutes(20));
     $this->http->reply(stripeRefundList([], false));
     $retry = stripeRefund($pay, 12500);
 
     expect($retry->refundId)->toBe($lost->refundId)
-        ->and($retry->status)->toBe(RefundStatus::FAILED)
-        ->and($retry->errorCode)->toBe(PaymentRefunder::NOT_RECEIVED)
+        ->and($retry->status)->toBe(RefundStatus::UNKNOWN)
         ->and(stripeRefundPosts($this->http))->toHaveCount(1);
 
-    // The reservation is released for a new request.
-    $this->http->replyUsing(fn () => stripeRefundFor($this->http, ['id' => 're_3FakeNew1']));
-    expect(stripeRefund($pay, 12500, 'refund/813/2')->status)->toBe(RefundStatus::CONFIRMED);
+    // Still reserved: a new request cannot return the same money a second time.
+    expect(fn () => stripeRefund($pay, 12500, 'refund/813/2'))
+        ->toThrow(RefundRefusedException::class, RefundRefusedException::EXCEEDS_REFUNDABLE);
+    expect(stripeRefundPosts($this->http))->toHaveCount(1);
+});
+
+it('answers null from findRefund() only for a complete empty list once the refund\'s window is over', function (?int $ago, bool $absent) {
+    $this->http->reply(stripeRefundList([], false));
+    $createdAt = $ago === null ? null : Carbon::now()->subSeconds($ago)->toDateTimeImmutable();
+
+    $found = (new StripeProvider($this->http))->findRefund(stripeRefundRequest(), $createdAt);
+
+    expect($found === null)->toBe($absent)
+        ->and($this->http->requests[0]['params'])->toBe(['payment_intent' => 'pi_3FakeRefund813', 'limit' => 100]);
+
+    if (!$absent) {
+        expect($found->status)->toBe(OutcomeStatus::UNKNOWN);
+    }
+})->with([
+    'operation 30 s ago: the POST may still run at Stripe' => [30, false],
+    'at the window end' => [360, false],
+    'operation 20 min ago' => [1200, true],
+    'operation time unknown' => [null, false],
+]);
+
+it('returns a refund findRefund() finds even while its window is open', function () {
+    $request = stripeRefundRequest();
+    $this->http->reply(stripeRefundList([stripeRefundObject(['id' => 're_3FakeYoung1', 'metadata' => ['afina_refund' => $request->refundId, 'afina_payment' => $request->paymentId]])]));
+
+    $found = (new StripeProvider($this->http))->findRefund($request, Carbon::now()->subSeconds(30)->toDateTimeImmutable());
+
+    expect($found->status)->toBe(OutcomeStatus::CONFIRMED)
+        ->and($found->providerRefundId)->toBe('re_3FakeYoung1');
+});
+
+it('counts the refund window from the configured lease', function () {
+    $this->http->reply(stripeRefundList([], false));
+
+    $found = (new StripeProvider($this->http, 900))->findRefund(stripeRefundRequest(), Carbon::now()->subMinutes(15)->toDateTimeImmutable());
+
+    expect($found?->status)->toBe(OutcomeStatus::UNKNOWN);
 });
 
 it('pages through the refunds list before deciding', function () {

@@ -29,6 +29,23 @@ it('registers the provider through the Finance registry without instantiating it
         ->and($registry->provider('stripe'))->toBeInstanceOf(PaymentProviderInterface::class);
 });
 
+it('builds the provider with the kernel operation lease, keeping a binding made earlier', function () {
+    $lease = static fn (StripeProvider $p): int => (new ReflectionProperty(StripeProvider::class, 'leaseSeconds'))->getValue($p);
+    (new aFinaStripeServiceProvider($this->app))->register();
+    $default = $this->app->make(StripeProvider::class);
+
+    $this->app['config']->set('cms.settings.aFina.operations.lease_seconds', 900);
+    $configured = $this->app->make(StripeProvider::class);
+
+    $kept = new StripeProvider(null, 42);
+    $this->app->instance(StripeProvider::class, $kept);
+    (new aFinaStripeServiceProvider($this->app))->register();
+
+    expect($lease($default))->toBe(StripeProvider::DEFAULT_LEASE_SECONDS)
+        ->and($lease($configured))->toBe(900)
+        ->and($this->app->make(StripeProvider::class))->toBe($kept);
+});
+
 it('registers when the registry was already resolved, and only once', function () {
     $registry = $this->app->make(ProviderRegistry::class);
     $provider = new aFinaStripeServiceProvider($this->app);
