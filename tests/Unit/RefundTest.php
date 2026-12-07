@@ -187,6 +187,7 @@ it('answers unknown, never rejected, for ambiguous Stripe errors at the provider
     '503' => [stripeError('api_error', 'unavailable'), 503],
     'rate limited' => [stripeError('invalid_request_error', 'Too many requests', 'rate_limit'), 429],
     'idempotency conflict' => [stripeError('idempotency_error', 'Keys for idempotent requests can only be used with the same parameters'), 400],
+    'same key still executing' => [stripeError('invalid_request_error', 'There is currently another in-progress request using this Idempotent Key.', 'idempotency_key_in_use'), 409],
     'no refund id' => [['object' => 'refund', 'status' => 'succeeded']],
     'unknown status' => [stripeRefundObject(['status' => 'something_new'])],
 ]);
@@ -354,6 +355,20 @@ it('releases a pending refund on refund.failed with Stripe\'s failure code', fun
         ->and(stripeRefundJournal())->toBe([]);
 });
 
+it('releases a pending refund canceled through refund.updated', function () {
+    [$pay] = stripeRefundCaptured('814', 12500, 'sepa_debit');
+    $this->http->replyUsing(fn () => stripeRefundFor($this->http, ['id' => 're_3FakeSepa3', 'status' => 'requires_action']));
+    $outcome = stripeRefund($pay, 12500, 'refund/814/1');
+
+    $response = stripeDeliver(stripeRefundEvent('evt_fake_re_cancel', 'refund.updated', stripeRefundFor($this->http, ['id' => 're_3FakeSepa3', 'status' => 'canceled', 'failure_reason' => 'merchant_request'])));
+    $row = stripeRefundRow($outcome->refundId);
+
+    expect($response->outcome)->toBe('accepted')
+        ->and($row->status)->toBe(RefundStatus::FAILED)
+        ->and($row->error_code)->toBe('merchant_request')
+        ->and(stripeRefundJournal())->toBe([]);
+});
+
 it('quarantines a refund that fails after it succeeded, for reconciliation', function () {
     [$pay] = stripeRefundCaptured();
     $this->http->replyUsing(fn () => stripeRefundFor($this->http, ['id' => 're_3FakeBack1']));
@@ -375,11 +390,14 @@ it('records a Dashboard refund as a fact without an operation, linked through it
     $this->http->reply(['id' => $pi, 'object' => 'payment_intent', 'livemode' => false, 'status' => 'succeeded', 'metadata' => ['afina_payment_id' => $pay]]);
 
     $response = stripeDeliver(stripeRefundEvent('evt_fake_re_dash', 'refund.created', $refund));
-    stripeDeliver(stripeRefundEvent('evt_fake_re_dash_u', 'refund.updated', $refund + ['metadata' => []]));
+    $this->http->reply(['id' => $pi, 'object' => 'payment_intent', 'livemode' => false, 'status' => 'succeeded', 'metadata' => ['afina_payment_id' => $pay]]);
+    $update = stripeDeliver(stripeRefundEvent('evt_fake_re_dash_u', 'refund.updated', $refund));
     $row = DB::table('afina_refunds')->first();
     $journal = stripeRefundJournal();
 
     expect($response->outcome)->toBe('accepted')
+        ->and($update->outcome)->toBe('accepted')
+        ->and($this->http->pending())->toBe(0)
         ->and($this->http->requests[count($this->http->requests) - 1]['url'])->toContain('/v1/payment_intents/' . $pi)
         ->and($journal)->toHaveCount(1)
         ->and($journal[0]->provider_fact_id)->toBe('re_3FakeDash1')

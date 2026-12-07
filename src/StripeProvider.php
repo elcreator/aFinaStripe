@@ -33,6 +33,7 @@ use Stripe\Exception\IdempotencyException;
 use Stripe\Exception\InvalidRequestException;
 use Stripe\Exception\RateLimitException;
 use Stripe\Exception\SignatureVerificationException;
+use Stripe\Exception\UnknownApiErrorException;
 use Stripe\HttpClient\ClientInterface;
 use Stripe\StripeClient;
 use Stripe\WebhookSignature;
@@ -937,7 +938,9 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      */
     private function classify(\Throwable $e, string $secret): array
     {
-        if ($e instanceof ApiConnectionException || $e instanceof RateLimitException || $e instanceof IdempotencyException) {
+        // A 409 (the same idempotency key still executing) and other unexpected statuses prove nothing either.
+        if ($e instanceof ApiConnectionException || $e instanceof RateLimitException || $e instanceof IdempotencyException
+            || $e instanceof UnknownApiErrorException) {
             return [OutcomeStatus::UNKNOWN, $e instanceof ApiConnectionException ? 'connection_error' : 'stripe_retryable'];
         }
 
