@@ -22,6 +22,10 @@ use Elcreator\aFinaStripe\StripeProvider;
 const STRIPE_PAYMENT_ID = '0192a4f0-7c1e-7d3a-9b1e-3f5c2a1d4e02';
 const STRIPE_OP_KEY = 'afina.payment.create:conn:abc123';
 
+afterEach(function () {
+    Carbon::setTestNow();
+});
+
 function stripeRequest(array $over = []): PaymentRequest
 {
     $connection = new class () implements ConnectionInterface {
@@ -375,7 +379,7 @@ it('finds the session of an operation recorded 30 hours ago, searching from the 
         ->and($http->requests)->toHaveCount(1)
         // Lease 300 s plus 60 s of clock margin on both sides.
         ->and($http->requests[0]['params']['created'])->toBe(['gte' => $at - 60, 'lte' => $at + 360]);
-})->after(fn () => Carbon::setTestNow());
+});
 
 it('ends the window after the configured lease, never before the HTTP timeout', function (int $lease, int $end) {
     $request = stripeRequest();
@@ -389,7 +393,7 @@ it('ends the window after the configured lease, never before the HTTP timeout', 
 })->with([
     'lease 900 s' => [900, 960],
     'lease 10 s' => [10, 140],
-])->after(fn () => Carbon::setTestNow());
+]);
 
 it('is inconclusive, never absent, without the operation time, but still finds a matching session', function () {
     $request = stripeRequest();
@@ -404,7 +408,7 @@ it('is inconclusive, never absent, without the operation time, but still finds a
     expect($miss->kind)->toBe(Recovery::INCONCLUSIVE)
         ->and($hit->kind)->toBe(Recovery::FOUND)
         ->and($http->requests[0]['params']['created'])->toBe(['gte' => $now - 86400]);
-})->after(fn () => Carbon::setTestNow());
+});
 
 it('is inconclusive while the create may still reach Stripe, absent once its window is over', function (int $ago, string $kind) {
     $request = stripeRequest();
@@ -418,7 +422,7 @@ it('is inconclusive while the create may still reach Stripe, absent once its win
     'at the window end' => [360, Recovery::INCONCLUSIVE],
     'just after it' => [361, Recovery::ABSENT],
     '30 h ago' => [30 * 3600, Recovery::ABSENT],
-])->after(fn () => Carbon::setTestNow());
+]);
 
 it('stays inconclusive when the window holds more sessions than the page cap', function () {
     $request = stripeRequest();
@@ -432,7 +436,7 @@ it('stays inconclusive when the window holds more sessions than the page cap', f
 
     expect($outcome->kind)->toBe(Recovery::INCONCLUSIVE)
         ->and($http->requests)->toHaveCount(5);
-})->after(fn () => Carbon::setTestNow());
+});
 
 it('takes the time and attempt from the operation context; after a second attempt it scans up to now', function () {
     $request = stripeRequest();
@@ -447,4 +451,4 @@ it('takes the time and attempt from the operation context; after a second attemp
         ->and($http->requests[0]['params']['created'])->toBe(['gte' => $createdAt->getTimestamp() - 60, 'lte' => $createdAt->getTimestamp() + 360])
         ->and($later->kind)->toBe(Recovery::ABSENT)
         ->and($http->requests[1]['params']['created'])->toBe(['gte' => $createdAt->getTimestamp() - 60]);
-})->after(fn () => Carbon::setTestNow());
+});
