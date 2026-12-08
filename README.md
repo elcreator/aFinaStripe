@@ -40,8 +40,8 @@ composer require elcreator/afinastripe
 ## Quick start
 
 1. In the Stripe Dashboard, take your account ID (`acct_…`) and a secret or restricted API key
-   for each mode (`sk_test_…`, `sk_live_…`). For refunds, a restricted key needs write access to
-   Refunds and read access to PaymentIntents.
+   for each mode (`sk_test_…`, `sk_live_…`). A restricted key needs write access to Checkout Sessions
+   (payments and their recovery) and to Refunds, and read access to PaymentIntents.
 2. In the EVO manager, open Modules > aFina > Connections > *Add connection*, pick Stripe and enter
    the secret key, the account ID and the environment. Leave *Webhook signing secret* empty for
    now. Create one connection per environment: `test` with the test key, `live` with the live key.
