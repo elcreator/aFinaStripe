@@ -107,7 +107,7 @@ final class StripeBilling
                 throw new BillingRejection('subscription_canceled');
             }
 
-            $item = StripeBillingEvents::item($sub);
+            $item = self::item($sub);
 
             if ($item['price'] !== $request->priceRef) {
                 self::usablePrice($client, $request->priceRef, $item);
@@ -121,7 +121,7 @@ final class StripeBilling
 
             // Charged now, the renewal date kept; until the top-up is paid Stripe keeps the old price (pending_update).
             $this->write($client, $request, 'update', fn (array $p, array $o) => $client->subscriptions->update($request->subscriptionRef, $p, $o), [
-                'items' => [['id' => $item['id'], 'price' => $request->priceRef]],
+                'items' => [['id' => $item['id'], 'price' => $request->priceRef, 'quantity' => $item['quantity']]],
                 'proration_behavior' => 'always_invoice',
                 'payment_behavior' => 'pending_if_incomplete',
             ]);
@@ -139,7 +139,7 @@ final class StripeBilling
                 throw new BillingRejection('subscription_canceling');
             }
 
-            $item = StripeBillingEvents::item($sub);
+            $item = self::item($sub);
 
             if ($item['price'] === $request->priceRef) {
                 $this->releaseSchedule($client, $request, $raw);
@@ -148,27 +148,38 @@ final class StripeBilling
             }
 
             $price = self::usablePrice($client, $request->priceRef, $item);
-            $interval = $price['recurring']['interval'];
-
             $end = $item['end'] ?? $sub['period_end'] ?? throw new FinanceException('The subscription has no period end.');
-            $quantity = $item['quantity'] ?? 1;
-            $schedule = self::liveSchedule($raw);
 
-            if ($schedule === null) {
-                $created = $this->write($client, $request, 'schedule', fn (array $p, array $o) => $client->subscriptionSchedules->create($p, $o),
-                    ['from_subscription' => $request->subscriptionRef]);
-                $schedule = $created->toArray();
+            // A trial running past the period end would need a trial in the new phase too: never guessed.
+            if (is_int($raw['trial_end'] ?? null) && $raw['trial_end'] > $end) {
+                throw new BillingRejection('trial_spans_change');
             }
 
-            $phases = [
-                ['items' => [['price' => $item['price'], 'quantity' => $quantity]],
-                    'start_date' => $schedule['current_phase']['start_date'] ?? $schedule['phases'][0]['start_date'] ?? $item['start'], 'end_date' => $end],
-                ['items' => [['price' => $request->priceRef, 'quantity' => $quantity]],
-                    'duration' => ['interval' => $interval, 'interval_count' => (int) ($price['recurring']['interval_count'] ?? 1)]],
-            ];
+            $schedule = self::liveSchedule($raw);
+            $created = false;
+
+            if ($schedule === null) {
+                // Stripe builds the current phase from the subscription: its discounts, tax rates, trial and settings.
+                $schedule = $this->write($client, $request, 'schedule', fn (array $p, array $o) => $client->subscriptionSchedules->create($p, $o),
+                    ['from_subscription' => $request->subscriptionRef])->toArray();
+                $created = true;
+            }
 
             if (self::scheduled($schedule, $item['price'], $request->priceRef, $end)) {
                 return;
+            }
+
+            try {
+                $phases = self::phases($schedule, $item, $request->priceRef, $price, $end);
+            } catch (BillingRejection $e) {
+                // Undo a schedule made for this change only: releasing it leaves the subscription as it was.
+                if ($created) {
+                    $this->write($client, $request, 'undo', fn (array $p, array $o) => $client->subscriptionSchedules->release((string) $schedule['id'], $p, $o),
+                        ['preserve_cancel_date' => true], (string) $schedule['id']);
+                    $this->applied = false;
+                }
+
+                throw $e;
             }
 
             // The renewal is billed at the new price by Stripe itself; release then leaves the subscription on it.
@@ -326,6 +337,7 @@ final class StripeBilling
             throw new BillingRejection('subscription_not_managed');
         }
 
+        self::item($sub);
         $schedule = is_array($raw['schedule'] ?? null) ? StripeBillingEvents::minimalSchedule($raw['schedule']) : null;
 
         if ($sub['schedule'] !== null && $schedule === null) {
@@ -335,6 +347,214 @@ final class StripeBilling
         $observed = self::observedAt($object);
 
         return [$observed === null ? null : StripeBillingEvents::state($sub, $schedule, $observed), $sub, $raw];
+    }
+
+    /** Phase fields this provider carries forward; anything else set on the current phase is refused. */
+    private const PHASE_FIELDS = ['add_invoice_items', 'application_fee_percent', 'automatic_tax', 'billing_cycle_anchor', 'billing_thresholds',
+        'collection_method', 'currency', 'default_payment_method', 'default_tax_rates', 'description', 'discounts', 'end_date', 'invoice_settings',
+        'items', 'metadata', 'on_behalf_of', 'proration_behavior', 'start_date', 'transfer_data', 'trial', 'trial_end'];
+
+    private const PHASE_ITEM_FIELDS = ['billing_thresholds', 'discounts', 'metadata', 'plan', 'price', 'quantity', 'tax_rates'];
+
+    /**
+     * The two phases of a downgrade: the current phase as Stripe holds it until $end, then the same settings with the
+     * new price for one interval. Discounts, tax rates, collection, payment method, automatic tax, invoice settings,
+     * Connect fields and metadata are carried into both; a trial stays in the current phase only.
+     *
+     * @throws BillingRejection for a setting that cannot be carried safely
+     */
+    private static function phases(array $schedule, array $item, string $priceRef, array $price, int $end): array
+    {
+        $start = $schedule['current_phase']['start_date'] ?? null;
+        $current = null;
+
+        foreach ($schedule['phases'] ?? [] as $phase) {
+            if (is_array($phase) && is_int($start) && ($phase['start_date'] ?? null) === $start) {
+                $current = $phase;
+            }
+        }
+
+        if ($current === null || array_diff(array_keys(array_filter($current, static fn ($v) => $v !== null && $v !== [])), self::PHASE_FIELDS) !== []) {
+            throw new BillingRejection('unsupported_schedule');
+        }
+
+        // One-off items are added when a phase starts: carried, they would be billed again.
+        if (($current['add_invoice_items'] ?? []) !== []) {
+            throw new BillingRejection('unsupported_schedule');
+        }
+
+        $items = array_values(array_filter($current['items'] ?? [], 'is_array'));
+
+        if (count($items) !== 1 || self::ref($items[0]['price'] ?? null) !== $item['price'] || ($items[0]['quantity'] ?? null) !== $item['quantity']
+            || array_diff(array_keys(array_filter($items[0], static fn ($v) => $v !== null && $v !== [])), self::PHASE_ITEM_FIELDS) !== []) {
+            throw new BillingRejection('unsupported_subscription_shape');
+        }
+
+        $trialEnd = $current['trial_end'] ?? null;
+
+        if (is_int($trialEnd) && $trialEnd > $end) {
+            throw new BillingRejection('trial_spans_change');
+        }
+
+        [$settings, $fresh] = self::phaseSettings($current);
+        [$itemSettings, $itemFresh] = self::itemSettings($items[0]);
+
+        // A bare coupon or promotion code would be applied afresh when the new phase starts.
+        if ($fresh || $itemFresh) {
+            throw new BillingRejection('discount_not_carried');
+        }
+
+        $first = $settings + [
+            'items' => [['price' => $item['price'], 'quantity' => $item['quantity']] + $itemSettings],
+            'start_date' => $start,
+            'end_date' => $end,
+        ];
+
+        if (is_int($trialEnd)) {
+            $first['trial_end'] = $trialEnd;
+        } elseif (($current['trial'] ?? false) === true) {
+            $first['trial'] = true;
+        }
+
+        return [$first, $settings + [
+            'items' => [['price' => $priceRef, 'quantity' => $item['quantity']] + $itemSettings],
+            'duration' => ['interval' => $price['recurring']['interval'], 'interval_count' => (int) ($price['recurring']['interval_count'] ?? 1)],
+        ]];
+    }
+
+    /** @return array{0: array<string, mixed>, 1: bool} the phase-level parameters, and whether a discount is a bare coupon or code */
+    private static function phaseSettings(array $phase): array
+    {
+        [$discounts, $fresh] = self::discounts($phase['discounts'] ?? null);
+        $tax = $phase['automatic_tax'] ?? null;
+        $invoice = $phase['invoice_settings'] ?? null;
+        $transfer = $phase['transfer_data'] ?? null;
+        $thresholds = $phase['billing_thresholds'] ?? null;
+
+        return [self::compact([
+            'application_fee_percent' => $phase['application_fee_percent'] ?? null,
+            'automatic_tax' => is_array($tax) ? self::compact(['enabled' => (bool) ($tax['enabled'] ?? false), 'liability' => self::liability($tax['liability'] ?? null)]) : null,
+            'billing_cycle_anchor' => $phase['billing_cycle_anchor'] ?? null,
+            'billing_thresholds' => is_array($thresholds) ? self::compact(['amount_gte' => $thresholds['amount_gte'] ?? null,
+                'reset_billing_cycle_anchor' => $thresholds['reset_billing_cycle_anchor'] ?? null]) : null,
+            'collection_method' => $phase['collection_method'] ?? null,
+            'currency' => $phase['currency'] ?? null,
+            'default_payment_method' => self::ref($phase['default_payment_method'] ?? null),
+            'default_tax_rates' => self::refs($phase['default_tax_rates'] ?? null),
+            'description' => $phase['description'] ?? null,
+            'discounts' => $discounts,
+            'invoice_settings' => is_array($invoice) ? self::compact([
+                'account_tax_ids' => self::refs($invoice['account_tax_ids'] ?? null),
+                'custom_fields' => is_array($invoice['custom_fields'] ?? null) && $invoice['custom_fields'] !== []
+                    ? array_map(static fn ($f) => ['name' => (string) ($f['name'] ?? ''), 'value' => (string) ($f['value'] ?? '')], $invoice['custom_fields']) : null,
+                'days_until_due' => $invoice['days_until_due'] ?? null,
+                'description' => $invoice['description'] ?? null,
+                'footer' => $invoice['footer'] ?? null,
+                'issuer' => self::liability($invoice['issuer'] ?? null),
+            ]) : null,
+            'metadata' => is_array($phase['metadata'] ?? null) && $phase['metadata'] !== [] ? $phase['metadata'] : null,
+            'on_behalf_of' => self::ref($phase['on_behalf_of'] ?? null),
+            'transfer_data' => is_array($transfer) ? self::compact(['destination' => self::ref($transfer['destination'] ?? null),
+                'amount_percent' => $transfer['amount_percent'] ?? null]) : null,
+        ]), $fresh];
+    }
+
+    /** @return array{0: array<string, mixed>, 1: bool} the item-level parameters besides price and quantity */
+    private static function itemSettings(array $item): array
+    {
+        [$discounts, $fresh] = self::discounts($item['discounts'] ?? null);
+        $thresholds = $item['billing_thresholds'] ?? null;
+
+        return [self::compact([
+            'billing_thresholds' => is_array($thresholds) && is_int($thresholds['usage_gte'] ?? null) ? ['usage_gte' => $thresholds['usage_gte']] : null,
+            'discounts' => $discounts,
+            'metadata' => is_array($item['metadata'] ?? null) && $item['metadata'] !== [] ? $item['metadata'] : null,
+            'tax_rates' => self::refs($item['tax_rates'] ?? null),
+        ]), $fresh];
+    }
+
+    /**
+     * Discounts as phase parameters. A discount already applied (`discount`) is the same discount in both phases;
+     * a bare coupon or promotion code is reported, since a new phase would apply it again.
+     *
+     * @return array{0: ?list<array<string, string>>, 1: bool}
+     */
+    private static function discounts(mixed $list): array
+    {
+        if (!is_array($list) || $list === []) {
+            return [null, false];
+        }
+
+        $out = [];
+        $fresh = false;
+
+        foreach ($list as $d) {
+            $discount = self::ref($d['discount'] ?? null);
+
+            if ($discount !== null) {
+                $out[] = ['discount' => $discount];
+                continue;
+            }
+
+            $coupon = self::ref($d['coupon'] ?? null);
+            $code = self::ref($d['promotion_code'] ?? null);
+
+            if ($coupon === null && $code === null) {
+                throw new BillingRejection('unsupported_schedule');
+            }
+
+            $out[] = $code !== null ? ['promotion_code' => $code] : ['coupon' => $coupon];
+            $fresh = true;
+        }
+
+        return [$out, $fresh];
+    }
+
+    private static function liability(mixed $value): ?array
+    {
+        return is_array($value) && is_string($value['type'] ?? null) ? self::compact(['type' => $value['type'], 'account' => self::ref($value['account'] ?? null)]) : null;
+    }
+
+    /** @return list<string>|null ids of references sent as ids or expanded objects; null when none */
+    private static function refs(mixed $list): ?array
+    {
+        if (!is_array($list) || $list === []) {
+            return null;
+        }
+
+        $ids = array_map(static fn ($v) => self::ref($v), array_values($list));
+
+        return in_array(null, $ids, true) ? throw new BillingRejection('unsupported_schedule') : $ids;
+    }
+
+    private static function ref(mixed $value): ?string
+    {
+        if (is_array($value)) {
+            $value = $value['id'] ?? null;
+        }
+
+        return is_string($value) && $value !== '' ? $value : null;
+    }
+
+    private static function compact(array $params): array
+    {
+        return array_filter($params, static fn ($v) => $v !== null && $v !== []);
+    }
+
+    /** The single item of a subscription with its quantity; anything else is not changed here. */
+    private static function item(array $sub): array
+    {
+        try {
+            $item = StripeBillingEvents::item($sub);
+        } catch (FinanceException) {
+            throw new BillingRejection('unsupported_subscription_shape');
+        }
+
+        if (!is_int($item['quantity'] ?? null) || $item['quantity'] < 1 || !is_string($item['id'] ?? null)) {
+            throw new BillingRejection('unsupported_subscription_shape');
+        }
+
+        return $item;
     }
 
     /**

@@ -101,7 +101,7 @@ it('upgrades now with an invoiced proration and records the state at Stripe\'s c
         ->and(stripeRequestLines($this->http))->toBe(['GET /v1/subscriptions/' . STRIPE_SUB, 'GET /v1/prices/' . STRIPE_PRICE_GOLD,
             'POST /v1/subscriptions/' . STRIPE_SUB, 'GET /v1/subscriptions/' . STRIPE_SUB])
         ->and($this->http->requests[2]['params'])->toBe([
-            'items' => [['id' => 'si_FakeItem1', 'price' => STRIPE_PRICE_GOLD]],
+            'items' => [['id' => 'si_FakeItem1', 'price' => STRIPE_PRICE_GOLD, 'quantity' => 1]],
             'proration_behavior' => 'always_invoice',
             'payment_behavior' => 'pending_if_incomplete',
         ])
@@ -112,6 +112,18 @@ it('upgrades now with an invoiced proration and records the state at Stripe\'s c
         ->and($result->state->localRef)->toBe(STRIPE_LOCAL)
         ->and($changed)->toHaveCount(1)
         ->and($changed[0]->payload)->toMatchArray(['status' => 'active', 'price_ref' => STRIPE_PRICE_GOLD, 'revision' => 1, 'observed_at' => '2026-12-06T10:00:07.000Z']);
+});
+
+it('keeps the quantity of the item when it changes the price', function () {
+    $this->http->reply(stripeSubRead([], ['price' => STRIPE_PRICE_SILVER, 'quantity' => 3]))
+        ->reply(stripePrice(STRIPE_PRICE_GOLD))
+        ->reply(stripeSub([], ['price' => STRIPE_PRICE_GOLD, 'quantity' => 3]))
+        ->reply(stripeSubRead([], ['price' => STRIPE_PRICE_GOLD, 'quantity' => 3]));
+
+    $result = stripeRecurring()->changePriceNow(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_GOLD, 'upgrade:seats');
+
+    expect($result->status)->toBe(OutcomeStatus::CONFIRMED)
+        ->and($this->http->requests[2]['params']['items'])->toBe([['id' => 'si_FakeItem1', 'price' => STRIPE_PRICE_GOLD, 'quantity' => 3]]);
 });
 
 it('drops a scheduled downgrade before an upgrade, and only drops it when the price is the current one', function () {
@@ -268,14 +280,131 @@ it('refuses a scheduled change it cannot make, without writing', function (array
     'an ended subscription' => [stripeSub(['status' => 'canceled']), null, 'subscription_canceled'],
 ]);
 
-it('refuses a subscription with several items as unsupported', function () {
-    $sub = stripeSub();
-    $sub['items']['data'][] = $sub['items']['data'][0];
+it('refuses a subscription with several items, or an item without a quantity, before any write', function (string $call, array $sub) {
     $this->http->reply($sub);
 
-    $result = stripeRecurring()->changePriceNow(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_SILVER, 'up:multi');
+    $result = stripeRecurring()->{$call}(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_SILVER, $call . ':shape');
 
-    expect([$result->status, $result->errorCode])->toBe([OutcomeStatus::REJECTED, 'unsupported_subscription']);
+    expect([$result->status, $result->errorCode])->toBe([OutcomeStatus::REJECTED, 'unsupported_subscription_shape'])
+        ->and(stripeRequestLines($this->http))->toBe(['GET /v1/subscriptions/' . STRIPE_SUB]);
+})->with(function () {
+    $multi = stripeSub();
+    $multi['items']['data'][] = ['id' => 'si_FakeItem2'] + $multi['items']['data'][0];
+    $bare = stripeSub();
+    unset($bare['items']['data'][0]['quantity']);
+
+    return [
+        'two items, changed now' => ['changePriceNow', $multi],
+        'two items, scheduled' => ['schedulePriceChange', $multi],
+        'no quantity, changed now' => ['changePriceNow', $bare],
+    ];
+});
+
+/** A current phase as Stripe builds it from a subscription with a discount, tax rates and its own settings. */
+function stripeRichPhase(array $over = [], array $item = []): array
+{
+    [$start, $end] = stripePeriod();
+
+    return $over + [
+        'start_date' => $start, 'end_date' => $end, 'currency' => 'eur', 'add_invoice_items' => [], 'application_fee_percent' => null,
+        'automatic_tax' => ['enabled' => true, 'disabled_reason' => null, 'liability' => ['type' => 'self']],
+        'billing_cycle_anchor' => null, 'billing_thresholds' => null, 'collection_method' => 'send_invoice',
+        'default_payment_method' => 'pm_FakeCard', 'default_tax_rates' => [['id' => 'txr_FakeVat', 'object' => 'tax_rate', 'percentage' => 23.0]],
+        'description' => null, 'discounts' => [['coupon' => null, 'discount' => 'di_FakeLoyal', 'promotion_code' => null]],
+        'invoice_settings' => ['account_tax_ids' => null, 'days_until_due' => 14, 'issuer' => ['type' => 'self']],
+        'metadata' => ['tier' => 'gold'], 'on_behalf_of' => null, 'proration_behavior' => 'create_prorations', 'transfer_data' => null,
+        'trial_end' => null,
+        'items' => [$item + ['price' => STRIPE_PRICE_GOLD, 'plan' => STRIPE_PRICE_GOLD, 'quantity' => 1, 'discounts' => [], 'metadata' => ['seat' => 'main'],
+            'billing_thresholds' => null, 'tax_rates' => [['id' => 'txr_FakeReduced', 'object' => 'tax_rate', 'percentage' => 10.0]]]],
+    ];
+}
+
+function stripeRichSchedule(array $phase): array
+{
+    return stripeSchedule(['current_phase' => ['start_date' => $phase['start_date'], 'end_date' => $phase['end_date']], 'phases' => [$phase]]);
+}
+
+it('carries the discount, tax rates and settings of the current phase into both phases of a downgrade', function () {
+    [$start, $end] = stripePeriod();
+    $this->http->reply(stripeSubRead([], ['quantity' => 3]))
+        ->reply(stripePrice(STRIPE_PRICE_SILVER))
+        ->reply(stripeRichSchedule(stripeRichPhase([], ['quantity' => 3])))
+        ->reply(stripeSchedule())
+        ->reply(stripeSubRead(['schedule' => stripeSchedule()], ['quantity' => 3]));
+
+    $result = stripeRecurring()->schedulePriceChange(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_SILVER, 'down:rich');
+    $settings = [
+        'automatic_tax' => ['enabled' => true, 'liability' => ['type' => 'self']],
+        'collection_method' => 'send_invoice',
+        'currency' => 'eur',
+        'default_payment_method' => 'pm_FakeCard',
+        'default_tax_rates' => ['txr_FakeVat'],
+        'discounts' => [['discount' => 'di_FakeLoyal']],
+        'invoice_settings' => ['days_until_due' => 14, 'issuer' => ['type' => 'self']],
+        'metadata' => ['tier' => 'gold'],
+    ];
+    $item = ['metadata' => ['seat' => 'main'], 'tax_rates' => ['txr_FakeReduced']];
+
+    expect($result->status)->toBe(OutcomeStatus::CONFIRMED)
+        ->and($this->http->requests[3]['params']['phases'])->toEqual([
+            $settings + ['items' => [['price' => STRIPE_PRICE_GOLD, 'quantity' => 3] + $item], 'start_date' => $start, 'end_date' => $end],
+            $settings + ['items' => [['price' => STRIPE_PRICE_SILVER, 'quantity' => 3] + $item], 'duration' => ['interval' => 'month', 'interval_count' => 1]],
+        ]);
+});
+
+it('keeps a trial that ends with the period in the current phase only', function () {
+    [$start, $end] = stripePeriod();
+    $this->http->reply(stripeSubRead(['status' => 'trialing', 'trial_start' => $start, 'trial_end' => $end]))
+        ->reply(stripePrice(STRIPE_PRICE_SILVER))
+        ->reply(stripeRichSchedule(stripeRichPhase(['trial_end' => $end])))
+        ->reply(stripeSchedule())
+        ->reply(stripeSubRead(['status' => 'trialing', 'trial_start' => $start, 'trial_end' => $end, 'schedule' => stripeSchedule()]));
+
+    stripeRecurring()->schedulePriceChange(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_SILVER, 'down:trial');
+    [$first, $second] = $this->http->requests[3]['params']['phases'];
+
+    expect($first['trial_end'])->toBe($end)->and($second)->not->toHaveKeys(['trial_end', 'trial']);
+});
+
+it('refuses a downgrade with a trial running past the period end, before writing', function () {
+    [, $end] = stripePeriod();
+    $this->http->reply(stripeSubRead(['status' => 'trialing', 'trial_end' => $end + 86400]))->reply(stripePrice(STRIPE_PRICE_SILVER));
+
+    $result = stripeRecurring()->schedulePriceChange(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_SILVER, 'down:longtrial');
+
+    expect([$result->status, $result->errorCode])->toBe([OutcomeStatus::REJECTED, 'trial_spans_change'])
+        ->and(array_filter($this->http->requests, static fn ($r) => $r['method'] === 'post'))->toBe([]);
+});
+
+it('refuses a phase it cannot carry, releasing a schedule it made for the change', function (array $phase, string $code) {
+    $this->http->reply(stripeSubRead())
+        ->reply(stripePrice(STRIPE_PRICE_SILVER))
+        ->reply(stripeRichSchedule($phase))
+        ->reply(stripeSchedule(['status' => 'released']));
+
+    $result = stripeRecurring()->schedulePriceChange(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_SILVER, 'down:' . $code);
+
+    expect([$result->status, $result->errorCode])->toBe([OutcomeStatus::REJECTED, $code])
+        ->and(stripeRequestLines($this->http))->toBe(['GET /v1/subscriptions/' . STRIPE_SUB, 'GET /v1/prices/' . STRIPE_PRICE_SILVER,
+            'POST /v1/subscription_schedules', 'POST /v1/subscription_schedules/sub_sched_FakeDown/release'])
+        ->and($this->http->requests[3]['params'])->toBe(['preserve_cancel_date' => 'true']);
+})->with([
+    'a bare coupon, applied again by a new phase' => [stripeRichPhase(['discounts' => [['coupon' => 'FAKEONCE', 'discount' => null, 'promotion_code' => null]]]), 'discount_not_carried'],
+    'a promotion code on the item' => [stripeRichPhase([], ['discounts' => [['coupon' => null, 'discount' => null, 'promotion_code' => 'promo_Fake']]]), 'discount_not_carried'],
+    'a one-off invoice item' => [stripeRichPhase(['add_invoice_items' => [['price' => 'price_1FakeSetup', 'quantity' => 1]]]), 'unsupported_schedule'],
+    'a phase field it does not know' => [stripeRichPhase(['pause_collection' => ['behavior' => 'void']]), 'unsupported_schedule'],
+    'a trial phase ending after the period' => [stripeRichPhase(['trial_end' => stripePeriod()[1] + 86400]), 'trial_spans_change'],
+    'a phase with another quantity' => [stripeRichPhase([], ['quantity' => 2]), 'unsupported_subscription_shape'],
+]);
+
+it('refuses to rewrite an existing schedule it cannot carry, leaving it as it is', function () {
+    $schedule = stripeRichSchedule(stripeRichPhase(['discounts' => [['coupon' => 'FAKEONCE', 'discount' => null, 'promotion_code' => null]]]));
+    $this->http->reply(stripeSubRead(['schedule' => $schedule]))->reply(stripePrice(STRIPE_PRICE_SILVER));
+
+    $result = stripeRecurring()->schedulePriceChange(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_SILVER, 'down:existing');
+
+    expect([$result->status, $result->errorCode])->toBe([OutcomeStatus::REJECTED, 'discount_not_carried'])
+        ->and(stripeRequestLines($this->http))->toBe(['GET /v1/subscriptions/' . STRIPE_SUB, 'GET /v1/prices/' . STRIPE_PRICE_SILVER]);
 });
 
 it('cancels at the period end, dropping a scheduled downgrade', function () {

@@ -32,14 +32,25 @@ part of the Stripe Price (for example `tax_behavior=inclusive`).
   its `cus_…` id. Access starts with the paid invoice's webhook, never with the customer's return to the site.
 - **Upgrade.** The renewal date stays, and the difference is invoiced at once. With
   `pending_if_incomplete` Stripe keeps the old price until that invoice is paid, so a declined card upgrades
-  nothing. An upgrade drops a downgrade scheduled before. To the current price it only drops that downgrade.
+  nothing. The item keeps its quantity. An upgrade drops a downgrade scheduled before. To the current price it
+  only drops that downgrade.
 - **Downgrade.** Stripe applies the new price at the period end itself, so the renewal is billed at the lower
   price whatever the site does. A new scheduled change replaces the previous one. A subscription that cancels at
   the period end is refused (`subscription_canceling`); resume it first. Canceling at the period end drops a
   scheduled downgrade, and a resume does not restore it.
+- **What a downgrade keeps.** Both phases are built from the current phase as Stripe holds it (made from the
+  subscription when it has no schedule yet): quantity, applied discounts, default and item tax rates, automatic
+  tax, collection method, default payment method, invoice settings, billing cycle anchor, Connect fields and
+  metadata. The new phase differs only in the price; a trial stays in the current phase. What cannot be carried
+  safely is refused, and a schedule made for that change is released again:
+  - `trial_spans_change`: the trial ends after the period end;
+  - `discount_not_carried`: a coupon or promotion code not yet applied as a discount, which a new phase would
+    apply again;
+  - `unsupported_schedule`: one-off invoice items on the current phase, or a phase setting this provider does
+    not know.
 - **Checks before writing.** The key mode must match the connection and the caller's environment; the
   subscription must be one this site opened (metadata `afina_local_ref`), of the connection's mode, with exactly
-  one item. A new price must be active, recurring and in the subscription's currency (`price_not_recurring`,
+  one item with a quantity (`unsupported_subscription_shape`). A new price must be active, recurring and in the subscription's currency (`price_not_recurring`,
   `currency_mismatch`). Each refusal names its code and changes nothing.
 - **Retries.** A call that needs several requests reads the subscription first and skips what is done already.
   Each write carries an `Idempotency-Key` made of aFina's key, the step and its parameters. A timeout, a
