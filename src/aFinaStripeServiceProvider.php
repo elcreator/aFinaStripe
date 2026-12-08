@@ -27,6 +27,7 @@ class aFinaStripeServiceProvider extends ServiceProvider
             $this->app->bind(StripeProvider::class, static fn ($app) => new StripeProvider(
                 null,
                 (int) $app['config']->get('cms.settings.aFina.operations.lease_seconds', StripeProvider::DEFAULT_LEASE_SECONDS),
+                (string) $app['config']->get('cms.settings.' . self::NAME . '.refunds.dashboard', self::defaults()['refunds']['dashboard']),
             ));
         }
 
@@ -35,6 +36,12 @@ class aFinaStripeServiceProvider extends ServiceProvider
         } else {
             $this->app->afterResolving(ProviderRegistry::class, $register);
         }
+    }
+
+    /** The package defaults (config/aFinaStripe.php). */
+    public static function defaults(): array
+    {
+        return require dirname(__DIR__) . '/config/aFinaStripe.php';
     }
 
     public function boot(): void

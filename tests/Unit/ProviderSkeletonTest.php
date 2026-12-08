@@ -46,6 +46,15 @@ it('builds the provider with the kernel operation lease, keeping a binding made 
         ->and($this->app->make(StripeProvider::class))->toBe($kept);
 });
 
+it('builds the provider with the Dashboard refund setting of the site', function () {
+    (new aFinaStripeServiceProvider($this->app))->register();
+    $default = $this->app->make(StripeProvider::class)->dashboardRefunds();
+    $this->app['config']->set('cms.settings.aFinaStripe.refunds.dashboard', 'manual');
+
+    expect($default)->toBe(StripeProvider::DASHBOARD_WEBHOOK)
+        ->and($this->app->make(StripeProvider::class)->dashboardRefunds())->toBe(StripeProvider::DASHBOARD_MANUAL);
+});
+
 it('registers when the registry was already resolved, and only once', function () {
     $registry = $this->app->make(ProviderRegistry::class);
     $provider = new aFinaStripeServiceProvider($this->app);
@@ -55,10 +64,12 @@ it('registers when the registry was already resolved, and only once', function (
     expect($registry->has('stripe'))->toBeTrue()->and($registry->all())->toHaveCount(1);
 });
 
-it('declares create, webhooks and refunds, no capture, cancel or authorize', function () {
+it('declares create, webhooks, refunds and recurring, no capture, cancel or authorize', function () {
     $manifest = StripeProvider::manifestDefinition();
 
-    expect($manifest->capabilities)->toBe([ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS, ProviderManifest::CAPABILITY_REFUND])
+    expect($manifest->capabilities)->toBe([ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS, ProviderManifest::CAPABILITY_REFUND,
+        ProviderManifest::CAPABILITY_RECURRING])
+        ->and($manifest->supportsRecurring())->toBeTrue()
         ->and($manifest->has('capture'))->toBeFalse()
         ->and($manifest->has('refund'))->toBeTrue()
         ->and($manifest->limits[ProviderManifest::LIMIT_PARTIAL_REFUND])->toBeTrue()
@@ -67,7 +78,10 @@ it('declares create, webhooks and refunds, no capture, cancel or authorize', fun
         ->and($manifest->webhookAuth)->toBe('signature')
         ->and($manifest->apiVersions)->toBe([StripeApi::API_VERSION]);
 
-    expect(array_intersect(['authorize', 'capture', 'cancel'], get_class_methods(StripeProvider::class)))->toBe([]);
+    // cancel() is RecurringProvider's subscription cancel, not a payment cancel.
+    expect(array_intersect(['authorize', 'capture'], get_class_methods(StripeProvider::class)))->toBe([])
+        ->and((string) (new ReflectionMethod(StripeProvider::class, 'cancel'))->getParameters()[0]->getType())
+        ->toBe(\Elcreator\aFina\Finance\Data\SubscriptionRequest::class);
 });
 
 it('declares the connection schema with encrypted secrets', function () {
@@ -89,6 +103,18 @@ it('pins the Stripe SDK major and API version', function () {
     if (class_exists(\Stripe\Util\ApiVersion::class)) {
         expect((int) explode('.', \Stripe\Stripe::VERSION)[0])->toBe(StripeApi::SDK_MAJOR);
     }
+});
+
+it('requires the aFina kernel with recurring billing (0.1.8 or later), still taking the dev-main path checkout', function () {
+    $composer = json_decode(file_get_contents(dirname(__DIR__, 2) . '/composer.json'), true);
+    $constraint = $composer['require']['elcreator/afina'];
+
+    expect(\Composer\Semver\Semver::satisfies('0.1.7', $constraint))->toBeFalse()
+        ->and(\Composer\Semver\Semver::satisfies('0.1.7.0', $constraint))->toBeFalse()
+        ->and(\Composer\Semver\Semver::satisfies('0.1.8', $constraint))->toBeTrue()
+        ->and(\Composer\Semver\Semver::satisfies('0.1.12', $constraint))->toBeTrue()
+        ->and(\Composer\Semver\Semver::satisfies('0.2.0', $constraint))->toBeFalse()
+        ->and(\Composer\Semver\Semver::satisfies('dev-main', $constraint))->toBeTrue();
 });
 
 it('keeps secrets out of masked output, health and notifications', function () {

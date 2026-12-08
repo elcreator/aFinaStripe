@@ -12,6 +12,9 @@ reach your server. Money is recorded only from verified Stripe webhooks.
 - Exactly one capture and one refund per Stripe object, however often, late or out of order the
   webhooks arrive.
 - Full and partial refunds from aFina, including refunds made in the Stripe Dashboard.
+- Subscriptions through Stripe Billing for aFina's recurring contract: hosted Checkout, upgrades now
+  with an invoiced proration, downgrades that Stripe applies at the period end, cancel and resume,
+  and one aFina payment per paid invoice, so each period can be refunded on its own.
 - Recovery after a timed-out create or refund without ever opening a second session or refund.
 - Only opaque references go to Stripe, never the customer's address or the manager's note;
   Stripe's messages are never stored.
@@ -21,8 +24,8 @@ reach your server. Money is recorded only from verified Stripe webhooks.
 
 - PHP 8.3+ with `ext-json`
 - Evolution CMS 3.5.9+
-- aFina (`elcreator/afina`) with its Finance layer, and the CMS scheduler running every minute
-  (see "Scheduled tasks" in aFina's README)
+- aFina (`elcreator/afina`) 0.1.8 or later with its Finance layer, and the CMS scheduler running
+  every minute (see "Scheduled tasks" in aFina's README)
 - A Stripe account
 - Optional: sCommerce, to offer the methods at checkout
 
@@ -66,6 +69,7 @@ composer require elcreator/afinastripe
   rows, delayed confirmation.
 - [Webhook events](docs/webhooks.md): the events to subscribe to and what each records.
 - [Refunds](docs/refunds.md): full and partial refunds, pending refunds, recovery, Dashboard refunds.
+- [Subscriptions](docs/subscriptions.md): Stripe Billing calls, prices, webhooks and refunds of one period.
 - [A create that timed out](docs/recovery.md): how a lost Checkout Session is found again.
 - [Testing against stripe-mock](docs/testing.md): running the suite without Stripe.
 - [Videos](docs/videos.md): checkout and payments on a real shop.
