@@ -179,6 +179,15 @@ it('refuses an upgrade to a price it cannot bill, before dropping a scheduled ch
         ->and(stripeRequestLines($this->http))->toBe(['GET /v1/subscriptions/' . STRIPE_SUB, 'GET /v1/prices/price_1FakeUsd']);
 });
 
+it('answers pending when Stripe took the change but cannot be read back', function () {
+    $this->http->reply(stripeSubRead([], ['price' => STRIPE_PRICE_SILVER]))->reply(stripePrice(STRIPE_PRICE_GOLD))
+        ->reply(stripeSub([], ['price' => STRIPE_PRICE_GOLD]))->timeout();
+
+    $result = stripeRecurring()->changePriceNow(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_GOLD, 'up:noreadback');
+
+    expect($result->status)->toBe(OutcomeStatus::PENDING)->and($result->state)->toBeNull()->and($this->http->pending())->toBe(0);
+});
+
 it('converges on a rerun: a subscription already on the new price gets no second update', function () {
     $this->http->reply(stripeSubRead())->reply(stripeSubRead());
 

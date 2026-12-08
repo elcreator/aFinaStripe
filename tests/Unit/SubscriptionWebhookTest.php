@@ -219,6 +219,26 @@ it('announces an upgrade top-up with the new price over the rest of the period',
     ]);
 });
 
+it('recognises prorations sent as invoice items of the subscription', function () {
+    [$start, $end] = stripePeriod();
+    $now = Carbon::now()->getTimestamp();
+    $asInvoiceItem = static function (array $line): array {
+        $line['parent'] = ['type' => 'invoice_item_details', 'invoice_item_details' => [
+            'invoice_item' => 'ii_FakeProration', 'proration' => true, 'proration_details' => null, 'subscription' => STRIPE_SUB,
+        ]];
+
+        return $line;
+    };
+    $invoice = stripeInvoice('in_1FakeTopUp2', 'pi_3FakeTopUp2', ['billing_reason' => 'subscription_update', 'amount_paid' => 667]);
+    $invoice['lines']['data'] = [$asInvoiceItem(stripeLine(STRIPE_PRICE_GOLD, 1236, $now, $end, true)), $asInvoiceItem(stripeLine(STRIPE_PRICE_SILVER, -569, $now, $end, true))];
+
+    stripeBillingDeliver('evt_inv_topup2', 'invoice.paid', $invoice);
+
+    expect(stripeBillingEvents(SubscriptionContract::INVOICE_PAID)[0]->payload)->toMatchArray([
+        'price_ref' => STRIPE_PRICE_GOLD, 'period_start' => stripeIso($now), 'period_end' => stripeIso($end),
+    ]);
+});
+
 it('leaves price and period out when the charged lines bill several prices', function () {
     [$start, $end] = stripePeriod();
     $invoice = stripeInvoice('in_1FakeMixed', 'pi_3FakeMixed', ['amount_paid' => 2180]);

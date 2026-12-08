@@ -444,11 +444,14 @@ final class StripeBillingEvents
     /** @return array<string, mixed> */
     private static function minimalLine(array $l): array
     {
-        $details = $l['parent']['subscription_item_details'] ?? null;
+        $item = $l['parent']['subscription_item_details'] ?? null;
+        // A proration may arrive as an invoice item of the subscription rather than as its item.
+        $invoiceItem = $l['parent']['invoice_item_details'] ?? null;
         $pricing = $l['pricing']['price_details'] ?? null;
 
         return [
-            'subscription' => is_array($details) || ($l['type'] ?? null) === 'subscription' || (($l['proration'] ?? false) === true && isset($l['subscription'])),
+            'subscription' => is_array($item) || (is_array($invoiceItem) && is_string($invoiceItem['subscription'] ?? null))
+                || ($l['type'] ?? null) === 'subscription' || (($l['proration'] ?? false) === true && is_string($l['subscription'] ?? null)),
             'price' => is_array($pricing) ? self::id($pricing['price'] ?? null) : self::id($l['price'] ?? null),
             'product' => is_array($pricing) ? self::str($pricing['product'] ?? null) : self::id($l['price']['product'] ?? null),
             'amount' => self::int($l['amount'] ?? null),

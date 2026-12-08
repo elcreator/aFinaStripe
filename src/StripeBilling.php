@@ -270,7 +270,17 @@ final class StripeBilling
             $client = ($this->client)($secret);
             [, $sub, $raw] = $this->read($client, $request);
             $change($client, $sub, $raw);
-            [$state, $after] = $this->read($client, $request);
+
+            try {
+                [$state, $after] = $this->read($client, $request);
+            } catch (\Throwable $e) {
+                // Stripe took the change but cannot be read back now: its webhook brings the state.
+                if ($this->applied) {
+                    return SubscriptionResult::pending();
+                }
+
+                throw $e;
+            }
 
             if ($state === null) {
                 return SubscriptionResult::pending();
