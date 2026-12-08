@@ -29,6 +29,23 @@ class FakeStripeHttp implements ClientInterface
         return $this;
     }
 
+    private function refundRead(string $method, string $path): ?array
+    {
+        $head = $this->queue[0] ?? null;
+        $object = is_array($head) ? ($head[1]['object'] ?? null) : null;
+
+        if ($this->refundReads === null || $method !== 'get') {
+            return null;
+        }
+
+        if (preg_match('#^/v1/payment_intents/(pi_[A-Za-z0-9_]+)$#', $path, $m) && $object !== 'payment_intent') {
+            return ['id' => $m[1], 'object' => 'payment_intent', 'livemode' => false, 'status' => 'succeeded', 'currency' => 'eur',
+                'amount' => $this->refundReads, 'amount_received' => $this->refundReads, 'metadata' => []];
+        }
+
+        return $path === '/v1/refunds' && $object !== 'list' ? ['object' => 'list', 'url' => '/v1/refunds', 'has_more' => false, 'data' => []] : null;
+    }
+
     public function pending(): int
     {
         return count($this->queue);
@@ -42,9 +59,20 @@ class FakeStripeHttp implements ClientInterface
         return $this;
     }
 
+    /**
+     * Off when null. Otherwise the amount a PaymentIntent received, answered (with no refunds) to the reads refund()
+     * makes before its POST, whenever the next queued reply is not such a read itself: a PaymentIntent, or a list.
+     */
+    public ?int $refundReads = null;
+
     public function request($method, $absUrl, $headers, $params, $hasFile, $apiMode = 'v1', $maxNetworkRetries = null)
     {
         $this->requests[] = ['method' => $method, 'url' => $absUrl, 'headers' => $headers, 'params' => $params];
+        $auto = $this->refundRead($method, (string) parse_url($absUrl, PHP_URL_PATH));
+
+        if ($auto !== null) {
+            return [json_encode($auto), 200, ['Date' => gmdate(DATE_RFC7231, Carbon::now()->getTimestamp())]];
+        }
         $next = array_shift($this->queue) ?? throw new \LogicException('Unexpected Stripe request: ' . $method . ' ' . $absUrl);
 
         if ($next instanceof \Throwable) {

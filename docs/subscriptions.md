@@ -93,9 +93,13 @@ from the time an event arrived:
 ## Refunds
 
 A paid period is refunded through aFina like any payment, from the order of that period: the refund goes to the
-invoice's PaymentIntent and leaves the other periods untouched. See [Refunds](refunds.md). A refund of a
-subscription invoice made in the Stripe Dashboard is not linked: Stripe does not put aFina's payment id on an
-invoice's PaymentIntent.
+invoice's PaymentIntent and leaves the other periods untouched. See [Refunds](refunds.md).
+
+A refund of a period made in the Stripe Dashboard is linked through the invoice its PaymentIntent paid. With
+`cms.settings.aFinaStripe.refunds.dashboard` = `webhook` (the default) it is recorded at once and
+`PaymentRefunded` names that period's order only; with `manual` it is held for the operator, and refunding that
+period on the site adopts it instead of refunding twice. Either way a site refund never returns money Stripe has
+already returned. See [Dashboard refunds](refunds.md#dashboard-refunds).
 
 ## Restricted key
 

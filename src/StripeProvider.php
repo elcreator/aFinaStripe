@@ -118,12 +118,34 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
     private const UUID = '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/D';
 
+    /** Dashboard refunds (no aFina metadata) of a payment of ours are recorded from their webhooks. */
+    public const DASHBOARD_WEBHOOK = 'webhook';
+
+    /** Dashboard refunds are held for the operator; a refund made later on the site adopts one of the same amount. */
+    public const DASHBOARD_MANUAL = 'manual';
+
+    /** Refund statuses that take money off the PaymentIntent, or may still do so. */
+    private const REFUND_COUNTED = ['succeeded', 'pending', 'requires_action'];
+
+    private const REFUND_STATUSES = ['succeeded', 'pending', 'requires_action', 'failed', 'canceled'];
+
+    private string $dashboardRefunds;
+
     /**
      * @param ClientInterface|null $http test seam; null uses the SDK's cURL client
      * @param int $leaseSeconds the kernel runner's operation lease: how long after its record time an attempt may still be sent
+     * @param string $dashboardRefunds `cms.settings.aFinaStripe.refunds.dashboard`: DASHBOARD_WEBHOOK or DASHBOARD_MANUAL;
+     *        anything else is manual, so nothing is applied that the setting did not ask for
      */
-    public function __construct(private ?ClientInterface $http = null, private int $leaseSeconds = self::DEFAULT_LEASE_SECONDS)
+    public function __construct(private ?ClientInterface $http = null, private int $leaseSeconds = self::DEFAULT_LEASE_SECONDS,
+        string $dashboardRefunds = self::DASHBOARD_WEBHOOK)
     {
+        $this->dashboardRefunds = $dashboardRefunds === self::DASHBOARD_WEBHOOK ? self::DASHBOARD_WEBHOOK : self::DASHBOARD_MANUAL;
+    }
+
+    public function dashboardRefunds(): string
+    {
+        return $this->dashboardRefunds;
     }
 
     private ?StripeBilling $billing = null;
@@ -338,20 +360,34 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     }
 
     /**
-     * POST /v1/refunds against the PaymentIntent of the capture (captureRef), under a Stripe
-     * idempotency key derived from the kernel's, with the aFina refund and payment uuids as
-     * metadata so webhooks and findRefund() link back. A Refund object carries no livemode, so
-     * test/live and the account are checked before anything is sent.
+     * POST /v1/refunds against the PaymentIntent of the capture (captureRef), under a Stripe idempotency key derived
+     * from the kernel's, with the aFina refund and payment uuids as metadata so webhooks and findRefund() link back.
+     * A Refund object carries no livemode, so test/live and the account are checked before anything is sent.
+     *
+     * Refunds also happen in the Stripe Dashboard, so the PaymentIntent's refunds and the PaymentIntent are read
+     * first (settledRefund()): a refund already carrying this refund's uuid is the answer; a Dashboard refund proven
+     * unrecorded is adopted; what Stripe still holds (received minus succeeded and pending refunds) must cover the
+     * amount, else it is refused (`already_refunded`, `refund_exceeds_remaining`) without a POST.
+     * A failure of these reads sends nothing, so it refuses. Stripe's `charge_already_refunded` is reconciled the
+     * same way, never left as an error that invites another try.
      */
     public function refund(RefundRequest $request): RefundResult
     {
         $secret = (string) $request->credentials->get('secret_key');
+        $sent = false;
 
         try {
             $rejection = self::refundRejection($request, $secret);
 
             if ($rejection !== null) {
                 return RefundResult::rejected($rejection);
+            }
+
+            $client = $this->client($secret);
+            $settled = $this->settledRefund($client, $request);
+
+            if ($settled !== null) {
+                return $settled;
             }
 
             $params = [
@@ -365,14 +401,133 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 $params['reason'] = 'requested_by_customer';
             }
 
-            $refund = $this->client($secret)->refunds->create($params, ['idempotency_key' => self::stripeIdempotencyKey($request->idempotencyKey)]);
+            $sent = true;
+
+            try {
+                $refund = $client->refunds->create($params, ['idempotency_key' => self::stripeIdempotencyKey($request->idempotencyKey)]);
+            } catch (InvalidRequestException $e) {
+                if ($e->getStripeCode() !== 'charge_already_refunded') {
+                    throw $e;
+                }
+
+                // Refunded meanwhile, e.g. in the Dashboard: Stripe took nothing, so look again.
+                return $this->settledRefund($client, $request) ?? RefundResult::rejected('already_refunded');
+            }
 
             return self::refundResult($refund->toArray());
+        } catch (BillingRejection $e) {
+            return RefundResult::rejected($e->reason);
         } catch (\Throwable $e) {
             [$status, $code] = $this->classify($e, $secret);
 
-            return $status === OutcomeStatus::REJECTED ? RefundResult::rejected($code) : RefundResult::unknown();
+            return $status === OutcomeStatus::REJECTED || !$sent ? RefundResult::rejected($code) : RefundResult::unknown();
         }
+    }
+
+    /**
+     * What Stripe already holds for this refund, or null when a new refund may be sent; BillingRejection when it may not.
+     *
+     * Refunds carrying aFina metadata are known to the kernel (recorded, or reserved while in flight). One without it
+     * was made outside aFina; whether the kernel recorded it from its webhook cannot be asked here (kernel gap), so it
+     * is adopted only when that is proven: Stripe can no longer cover the amount the kernel still allows, so some
+     * refund is unrecorded, and the only unmarked refund has exactly this amount. In manual mode an unmarked refund
+     * of this amount that Stripe could still cover next to a new one is refused (`dashboard_refund_unconfirmed`)
+     * rather than guessed either way; in webhook mode it is taken as recorded by its webhook.
+     */
+    private function settledRefund(StripeClient $client, RefundRequest $request): ?RefundResult
+    {
+        $amount = StripeAmount::toStripe($request->money);
+        $currency = strtolower($request->money->currency);
+        $counted = 0;
+        $unmarked = [];
+
+        foreach ($this->allRefunds($client, $request->captureRef) as $refund) {
+            $status = $refund['status'] ?? null;
+            $mark = $refund['metadata'][self::META_REFUND] ?? null;
+
+            if ($mark === $request->refundId) {
+                return self::refundResult($refund);
+            }
+
+            if (!in_array($status, self::REFUND_STATUSES, true) || !is_int($refund['amount'] ?? null) || !is_string($refund['id'] ?? null)) {
+                throw new BillingRejection('refund_status_unknown');
+            }
+
+            if (!in_array($status, self::REFUND_COUNTED, true)) {
+                continue;
+            }
+
+            if (strtolower((string) ($refund['currency'] ?? '')) !== $currency) {
+                throw new BillingRejection('currency_mismatch');
+            }
+
+            $counted += $refund['amount'];
+
+            if ($mark === null) {
+                $unmarked[] = $refund;
+            }
+        }
+
+        $intent = $client->paymentIntents->retrieve($request->captureRef)->toArray();
+        $received = $intent['amount_received'] ?? null;
+
+        if (!is_int($received) || strtolower((string) ($intent['currency'] ?? '')) !== $currency) {
+            throw new BillingRejection('capture_not_refundable');
+        }
+
+        $remaining = $received - $counted;
+        $same = array_values(array_filter($unmarked, static fn ($r) => $r['amount'] === $amount));
+
+        if ($remaining < $amount) {
+            if (count($unmarked) === 1 && count($same) === 1) {
+                return $this->adopt($client, $request, $same[0]);
+            }
+
+            throw new BillingRejection($remaining <= 0 ? 'already_refunded' : 'refund_exceeds_remaining');
+        }
+
+        if ($same !== [] && $this->dashboardRefunds === self::DASHBOARD_MANUAL) {
+            throw new BillingRejection('dashboard_refund_unconfirmed');
+        }
+
+        return null;
+    }
+
+    /** Puts this refund's metadata on a refund made outside aFina, under its own step key, and answers with it. */
+    private function adopt(StripeClient $client, RefundRequest $request, array $refund): RefundResult
+    {
+        $adopted = $client->refunds->update((string) $refund['id'],
+            ['metadata' => [self::META_REFUND => $request->refundId, self::META_PAYMENT => $request->paymentId]],
+            ['idempotency_key' => self::stripeIdempotencyKey($request->idempotencyKey . '|adopt|' . $refund['id'])]);
+
+        return self::refundResult($adopted->toArray());
+    }
+
+    /** @return list<array> every refund of a PaymentIntent, newest first; BillingRejection when the list cannot be read in full */
+    private function allRefunds(StripeClient $client, string $intent): array
+    {
+        $params = ['payment_intent' => $intent, 'limit' => 100];
+        $all = [];
+
+        for ($page = 0; $page < self::REFUND_LOOKUP_PAGES; $page++) {
+            $list = $client->refunds->all($params)->toArray();
+            $rows = $list['data'] ?? null;
+            $last = is_array($rows) && $rows !== [] ? (end($rows)['id'] ?? null) : null;
+
+            if (!is_array($rows) || !is_bool($list['has_more'] ?? null) || ($list['has_more'] && !is_string($last))) {
+                break;
+            }
+
+            array_push($all, ...$rows);
+
+            if ($list['has_more'] === false) {
+                return $all;
+            }
+
+            $params['starting_after'] = $last;
+        }
+
+        throw new BillingRejection('refund_lookup_incomplete');
     }
 
     /**
@@ -748,7 +903,51 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
         if (is_string($ref) && $ref !== '') {
             $data['refunds'][0]['payment_ref'] = $ref;
+
+            return $data;
         }
+
+        return $this->withInvoiceRef($data, $secret, $refund['payment_intent']);
+    }
+
+    /**
+     * A subscription invoice's PaymentIntent carries no aFina metadata; its invoice does (through the subscription).
+     * The invoice payment of the PaymentIntent is listed with its invoice: exactly one, of an invoice of ours, links
+     * the refund by the PaymentIntent, which the kernel holds as the invoice payment's remote id. None, or only
+     * invoices of others, leave it foreign. A list that is cut short or names several invoices of ours is flagged
+     * for quarantine; a transport failure throws (503).
+     */
+    private function withInvoiceRef(array $data, string $secret, string $intent): array
+    {
+        try {
+            $list = $this->client($secret)->invoicePayments->all([
+                'payment' => ['type' => 'payment_intent', 'payment_intent' => $intent], 'expand' => ['data.invoice'], 'limit' => 10,
+            ])->toArray();
+        } catch (\Throwable) {
+            throw new \RuntimeException('The invoice of a refunded PaymentIntent could not be read.');
+        }
+
+        $ours = [];
+
+        foreach (is_array($list['data'] ?? null) ? $list['data'] : [] as $payment) {
+            $invoice = is_array($payment['invoice'] ?? null) ? StripeBillingEvents::minimalInvoice($payment['invoice']) : null;
+
+            if (StripeBillingEvents::ours($invoice) && $invoice['subscription'] !== null) {
+                $ours[$invoice['id']] = true;
+            }
+        }
+
+        if ($ours === []) {
+            return $data;
+        }
+
+        if (count($ours) !== 1 || ($list['has_more'] ?? null) !== false) {
+            $data['refunds'][0]['link'] = 'unreadable';
+
+            return $data;
+        }
+
+        $data['refunds'][0]['invoice'] = array_key_first($ours);
 
         return $data;
     }
@@ -892,9 +1091,22 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             $intent = $r['payment_intent'] ?? null;
             $ref = $r['payment_ref'] ?? $d['payment_ref'] ?? null;
             $status = $r['status'] ?? '';
+            // A refund of a subscription invoice links by its PaymentIntent, the invoice payment's remote id.
+            $invoice = is_string($r['invoice'] ?? null) ? $r['invoice'] : null;
 
-            if (!is_string($r['refund'] ?? null) || !is_string($intent) || $intent === '' || !is_string($ref)) {
+            if (($r['link'] ?? null) === 'unreadable') {
+                throw new QuarantineException('invalid_event');
+            }
+
+            if (!is_string($r['refund'] ?? null) || !is_string($intent) || $intent === '' || (!is_string($ref) && $invoice === null)) {
                 continue;
+            }
+
+            $refundRef = $r['refund_ref'] ?? null;
+
+            // Made outside aFina: in manual mode it waits for the operator, and a site refund of it adopts it.
+            if ($refundRef === null && $status === 'succeeded' && $this->dashboardRefunds === self::DASHBOARD_MANUAL) {
+                throw new QuarantineException('dashboard_refund_held');
             }
 
             $evidence = array_filter([
@@ -902,16 +1114,16 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 'refund_status' => $status,
                 'payment_intent' => $intent,
                 'charge' => $r['charge'] ?? null,
+                'invoice' => $invoice,
             ], static fn ($v) => $v !== null && $v !== '');
-            $refundRef = $r['refund_ref'] ?? null;
 
             if ($status === 'succeeded') {
                 $money = is_int($r['amount'] ?? null) && is_string($r['currency'] ?? null) ? StripeAmount::fromStripe($r['amount'], $r['currency']) : null;
-                $facts[] = new ProviderFact(FactKind::REFUND, $r['refund'], $intent, $ref,
+                $facts[] = new ProviderFact(FactKind::REFUND, $r['refund'], $intent, is_string($ref) ? $ref : null,
                     $money ?? throw new FinanceException('The Stripe refund amount is not representable.'),
                     $at, '', $evidence, (string) ($r['refund_reason'] ?? ''), $refundRef, $intent);
             } elseif ($status === 'failed' || $status === 'canceled') {
-                $facts[] = new ProviderFact(FactKind::REFUND_FAILED, $r['refund'], $intent, $ref, null, $at, '', $evidence,
+                $facts[] = new ProviderFact(FactKind::REFUND_FAILED, $r['refund'], $intent, is_string($ref) ? $ref : null, null, $at, '', $evidence,
                     self::refundFailure($status, $r['reason'] ?? null), $refundRef, $intent);
             }
         }

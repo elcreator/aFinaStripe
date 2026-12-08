@@ -411,6 +411,7 @@ it('refunds one paid period through aFina, leaving the other period untouched', 
     $invoices->allocate($this->connection->id(), 'in_1FakePeriod1', 'scommerce', 'order', '901');
     $invoices->allocate($this->connection->id(), 'in_1FakePeriod2', 'scommerce', 'order', '902');
     $second = stripeInvoicePaymentRow('in_1FakePeriod2');
+    $this->http->refundReads = 1490;
     $this->http->replyUsing(fn () => stripeRefundFor($this->http, ['id' => 're_3FakePeriod2', 'status' => 'pending']));
 
     $outcome = stripeRefund($second->uuid, 1490, 'refund/period/902');

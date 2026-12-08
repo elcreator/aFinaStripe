@@ -22,6 +22,8 @@ require_once __DIR__ . '/../Support/stripe_refunds.php';
 beforeEach(function () {
     $this->app = stripeRefundBoot();
     $this->http = stripeFinanceHttp();
+    // refund() reads the PaymentIntent and its refunds before it sends; these tests are about what follows.
+    $this->http->refundReads = 12500;
 });
 
 afterEach(function () {
@@ -166,8 +168,10 @@ it('fails a refund Stripe refuses with a 4xx, keeping only its code', function (
     $outcome = stripeRefund($pay, 4000);
     $stored = json_encode(DB::table('afina_refunds')->get()) . json_encode(DB::table('afina_operations')->get());
 
+    // Refunded meanwhile: the refunds are listed again, and with nothing to adopt the code is final.
     expect($outcome->status)->toBe(RefundStatus::FAILED)
-        ->and($outcome->errorCode)->toBe('charge_already_refunded')
+        ->and($outcome->errorCode)->toBe('already_refunded')
+        ->and(stripeRequestLines($this->http))->toBe(['POST /v1/checkout/sessions', 'GET /v1/refunds', 'GET /v1/payment_intents/pi_3FakeRefund813', 'POST /v1/refunds', 'GET /v1/refunds', 'GET /v1/payment_intents/pi_3FakeRefund813'])
         ->and($stored)->not->toContain('4242')
         ->and($stored)->not->toContain('already been refunded');
 });
@@ -209,10 +213,13 @@ it('sends the same Idempotency-Key when refund() repeats, and Stripe\'s replay m
     $first = $provider->refund(stripeRefundRequest());
     $second = $provider->refund(stripeRefundRequest());
 
+    $posts = array_keys(array_filter($this->http->requests, static fn ($r) => $r['method'] === 'post'));
+
     expect($first->providerRefundId)->toBe('re_3FakeSame1')
         ->and($second->toArray())->toBe($first->toArray())
-        ->and($this->http->header(0, 'Idempotency-Key'))->toBe($this->http->header(1, 'Idempotency-Key'))
-        ->and($this->http->header(0, 'Idempotency-Key'))->toBe(StripeProvider::stripeIdempotencyKey('afina.payment.refund:c:abc'));
+        ->and($posts)->toHaveCount(2)
+        ->and($this->http->header($posts[0], 'Idempotency-Key'))->toBe($this->http->header($posts[1], 'Idempotency-Key'))
+        ->and($this->http->header($posts[0], 'Idempotency-Key'))->toBe(StripeProvider::stripeIdempotencyKey('afina.payment.refund:c:abc'));
 });
 
 it('returns the same refund for a repeated instruction without calling Stripe again', function () {
@@ -352,6 +359,7 @@ it('pages through the refunds list before deciding', function () {
 });
 
 it('answers findRefund() unknown, never null, when the lookup cannot prove absence', function (Closure $arrange, array $over = []) {
+    $this->http->refundReads = null;
     $arrange($this->http);
 
     $found = (new StripeProvider($this->http))->findRefund(stripeRefundRequest($over));
@@ -480,7 +488,13 @@ it('records a Dashboard refund as a fact without an operation, linked through it
 
 it('ignores a refund of a PaymentIntent that is not ours', function (array|null $intent, int $status = 200) {
     stripeRefundCaptured();
+    $this->http->refundReads = null;
     $intent === null ? null : $this->http->reply($intent, $status);
+
+    // A PaymentIntent without our payment id may still pay an invoice of ours: none here.
+    if ($status === 200) {
+        $this->http->reply(['object' => 'list', 'url' => '/v1/invoice_payments', 'has_more' => false, 'data' => []]);
+    }
 
     $response = stripeDeliver(stripeRefundEvent('evt_fake_re_foreign', 'refund.created', stripeRefundObject(['id' => 're_3FakeForeign', 'payment_intent' => 'pi_3FakeForeign'])));
 

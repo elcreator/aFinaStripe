@@ -14,11 +14,18 @@ the captured amount.
 - Before anything is sent, the key mode (`sk_test_`/`sk_live_`) must match the payment's
   environment and the connection, and the connection's account must be the payment's. Otherwise
   the refund fails as `environment_mismatch` or `account_mismatch` and Stripe is not called.
+- Refunds also happen in the Stripe Dashboard, so before the `POST` the provider lists the
+  PaymentIntent's refunds and reads the PaymentIntent (see [Dashboard refunds](#dashboard-refunds)).
+  A refund that Stripe can no longer cover fails as `already_refunded` or
+  `refund_exceeds_remaining` and nothing is sent. If these reads fail, nothing was sent, so the
+  refund fails with the error's code (`connection_error`, `refund_lookup_incomplete`, ...) and can
+  be asked again.
 - Stripe's answer: `succeeded` confirms the refund. `pending` and `requires_action` keep it
   pending: SEPA Direct Debit refunds finish days later, and so do card refunds waiting for
   balance. The webhook confirms or fails them then. `failed` and `canceled` fail it with Stripe's
-  code, for example `declined`, and a 4xx error fails it with Stripe's error code, for example
-  `charge_already_refunded`. Messages are never stored.
+  code, for example `declined`, and a 4xx error fails it with Stripe's error code. Stripe's
+  `charge_already_refunded` is looked at again first: a Dashboard refund it can adopt is the
+  answer, otherwise the refund fails as `already_refunded`. Messages are never stored.
 - A timeout, a connection error, a rate limit or a Stripe 5xx leaves the refund `unknown` and
   reserved. It is never sent again under the same key. Instead, aFina's retry or
   `afina:finance:recover` lists the PaymentIntent's refunds (`GET /v1/refunds?payment_intent=…`)
@@ -32,11 +39,51 @@ the captured amount.
   unknown.
 - A refund that succeeded and later fails (`refund.failed`) is quarantined for reconciliation.
   It is not reversed automatically.
-- A refund made in the Stripe Dashboard has no aFina metadata. When its event arrives, the
-  provider reads its PaymentIntent once to find the aFina payment, then records the refund
-  without an aFina operation. A refund of a PaymentIntent that aFina did not create records
-  nothing. If the PaymentIntent cannot be read, the webhook answers 503 and Stripe retries.
+
+## Dashboard refunds
+
+People with Stripe access who are not site managers (an accountant, say) refund in the Stripe
+Dashboard. Such a refund has no aFina metadata. When its event arrives, the provider finds its
+payment by the PaymentIntent: by the aFina payment id Checkout put on it, or, for a subscription
+invoice, by the invoice it paid (`GET /v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=…`
+with the invoice expanded), whose subscription carries aFina's metadata. A refund of a
+PaymentIntent that aFina did not create records nothing. If these reads fail, the webhook answers
+503 and Stripe retries.
+
+What happens next is the setting `cms.settings.aFinaStripe.refunds.dashboard` (defaults in
+`config/aFinaStripe.php`):
+
+| Value | A Dashboard refund | A later refund of the same money on the site |
+|---|---|---|
+| `webhook` (default) | recorded at once on its payment, without an aFina operation: `PaymentRefunded` for that payment's order, for a subscription the order of that period only | refused as `already_refunded` or `refund_exceeds_remaining` when Stripe can no longer cover it |
+| `manual` | held: the event's receipt is quarantined as `dashboard_refund_held`, the order is untouched | adopts the Dashboard refund instead of sending a second one |
+
+Any other value acts as `manual`. The default is `webhook`: the money is already back with the
+customer, so the order should say so without waiting for someone to repeat the refund on the site,
+and the payment of one period carries it to that period's order only.
+
+Before every refund from the site, in both modes, the provider compares what Stripe holds with
+the request:
+
+- A refund already carrying this refund's id is the answer; nothing is sent again.
+- A refund with aFina metadata is known to aFina. One without it was made outside aFina, and
+  whether aFina already recorded it from its webhook cannot be asked of aFina yet. So it is adopted
+  only when that is proven: Stripe can no longer cover the requested amount, and the only refund
+  without aFina metadata has exactly that amount. Adopting puts this refund's metadata on it
+  (`POST /v1/refunds/{id}` under its own `Idempotency-Key`), so its later events link to it.
+- Otherwise the amount must fit what Stripe still holds: the amount received minus succeeded,
+  pending and `requires_action` refunds. An unknown refund status or another currency refuses.
+- In `manual` mode a refund without aFina metadata of the requested amount, next to which Stripe
+  could still cover a new refund, is refused as `dashboard_refund_unconfirmed`: it may be the held
+  Dashboard refund or one recorded earlier, and guessing would either refund twice or confirm a
+  refund that moved no money. A partial Dashboard refund followed by a site refund of the same
+  amount ends here. In `webhook` mode such a refund is taken as recorded by its webhook, and a new
+  refund is sent.
+
+Switching from `webhook` to `manual` keeps Dashboard refunds recorded before as they are. Holding a
+receipt needs an operator to look at quarantined webhook receipts, which aFina's admin does not
+show yet.
 
 For refunds to settle, subscribe the endpoint to `refund.created`, `refund.updated` and
 `refund.failed`. The restricted key needs write access to Refunds and read access to
-PaymentIntents.
+PaymentIntents and, for subscriptions, Invoices (invoice payments).
