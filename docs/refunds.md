@@ -46,9 +46,10 @@ People with Stripe access who are not site managers (an accountant, say) refund 
 Dashboard. Such a refund has no aFina metadata. When its event arrives, the provider finds its
 payment by the PaymentIntent: by the aFina payment id Checkout put on it, or, for a subscription
 invoice, by the invoice it paid (`GET /v1/invoice_payments?payment[type]=payment_intent&payment[payment_intent]=…`
-with the invoice expanded), whose subscription carries aFina's metadata. A refund of a
-PaymentIntent that aFina did not create records nothing. If these reads fail, the webhook answers
-503 and Stripe retries.
+with the invoice expanded, 100 per page up to 10 pages), whose subscription carries aFina's metadata.
+A refund of a PaymentIntent that aFina did not create records nothing. If these reads fail, the
+webhook answers 503 and Stripe retries; a list that cannot be read to the end, or names two
+invoices of ours, quarantines the event.
 
 What happens next is the setting `cms.settings.aFinaStripe.refunds.dashboard` (defaults in
 `config/aFinaStripe.php`):
@@ -80,9 +81,18 @@ the request:
   amount ends here. In `webhook` mode such a refund is taken as recorded by its webhook, and a new
   refund is sent.
 
-Switching from `webhook` to `manual` keeps Dashboard refunds recorded before as they are. Holding a
-receipt needs an operator to look at quarantined webhook receipts, which aFina's admin does not
-show yet.
+**Current limits, until aFina can report which refunds it recorded and list held receipts (kernel
+card K49, then aFinaStripe F10):**
+
+- In `manual` mode a partial Dashboard refund cannot be recorded. Its webhook is held, and a site
+  refund of the same amount is refused as `dashboard_refund_unconfirmed`. Only a Dashboard refund
+  that leaves Stripe unable to cover the site refund (for example a full refund of a period) is
+  adopted.
+- A held refund is a quarantined webhook receipt (`dashboard_refund_held`). aFina's admin does not
+  list quarantined receipts yet, and they cannot be replayed or dismissed there.
+- In `webhook` mode a site refund of the same partial amount, made before the Dashboard refund's
+  webhook is processed, is sent as a second refund.
+- Switching from `webhook` to `manual` keeps Dashboard refunds recorded before as they are.
 
 For refunds to settle, subscribe the endpoint to `refund.created`, `refund.updated` and
 `refund.failed`. The restricted key needs write access to Refunds and read access to

@@ -923,41 +923,58 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
     /**
      * A subscription invoice's PaymentIntent carries no aFina metadata; its invoice does (through the subscription).
-     * The invoice payment of the PaymentIntent is listed with its invoice: exactly one, of an invoice of ours, links
-     * the refund by the PaymentIntent, which the kernel holds as the invoice payment's remote id. None, or only
-     * invoices of others, leave it foreign. A list that is cut short or names several invoices of ours is flagged
-     * for quarantine; a transport failure throws (503).
+     * The invoice payments of the PaymentIntent are listed with their invoices, 100 per page up to
+     * REFUND_LOOKUP_PAGES: exactly one invoice of ours links the refund by the PaymentIntent, which the kernel holds
+     * as the invoice payment's remote id. A complete list without one leaves it foreign. A list that cannot be read
+     * to the end (more pages, a malformed page) or names several invoices of ours is flagged for quarantine, a key
+     * without access to invoices too; a transport failure throws (503).
      */
     private function withInvoiceRef(array $data, string $secret, string $intent): array
     {
-        try {
-            $list = $this->client($secret)->invoicePayments->all([
-                'payment' => ['type' => 'payment_intent', 'payment_intent' => $intent], 'expand' => ['data.invoice'], 'limit' => 10,
-            ])->toArray();
-        } catch (PermissionException) {
-            // A restricted key without read access to invoices cannot tell; retrying would not change that.
-            $data['refunds'][0]['link'] = 'forbidden';
-
-            return $data;
-        } catch (\Throwable) {
-            throw new \RuntimeException('The invoice of a refunded PaymentIntent could not be read.');
-        }
-
+        $params = ['payment' => ['type' => 'payment_intent', 'payment_intent' => $intent], 'expand' => ['data.invoice'], 'limit' => 100];
         $ours = [];
+        $complete = false;
 
-        foreach (is_array($list['data'] ?? null) ? $list['data'] : [] as $payment) {
-            $invoice = is_array($payment['invoice'] ?? null) ? StripeBillingEvents::minimalInvoice($payment['invoice']) : null;
+        for ($page = 0; $page < self::REFUND_LOOKUP_PAGES; $page++) {
+            try {
+                $list = $this->client($secret)->invoicePayments->all($params)->toArray();
+            } catch (PermissionException) {
+                // A restricted key without read access to invoices cannot tell; retrying would not change that.
+                $data['refunds'][0]['link'] = 'forbidden';
 
-            if (StripeBillingEvents::ours($invoice) && $invoice['subscription'] !== null) {
-                $ours[$invoice['id']] = true;
+                return $data;
+            } catch (\Throwable) {
+                throw new \RuntimeException('The invoice of a refunded PaymentIntent could not be read.');
             }
+
+            $rows = $list['data'] ?? null;
+            $last = is_array($rows) && $rows !== [] ? (end($rows)['id'] ?? null) : null;
+
+            if (!is_array($rows) || !is_bool($list['has_more'] ?? null) || ($list['has_more'] && !is_string($last))) {
+                break;
+            }
+
+            foreach ($rows as $payment) {
+                $invoice = is_array($payment['invoice'] ?? null) ? StripeBillingEvents::minimalInvoice($payment['invoice']) : null;
+
+                if (StripeBillingEvents::ours($invoice) && $invoice['subscription'] !== null) {
+                    $ours[$invoice['id']] = true;
+                }
+            }
+
+            if ($list['has_more'] === false) {
+                $complete = true;
+                break;
+            }
+
+            $params['starting_after'] = $last;
         }
 
-        if ($ours === []) {
+        if ($complete && $ours === []) {
             return $data;
         }
 
-        if (count($ours) !== 1 || ($list['has_more'] ?? null) !== false) {
+        if (!$complete || count($ours) !== 1) {
             $data['refunds'][0]['link'] = 'unreadable';
 
             return $data;

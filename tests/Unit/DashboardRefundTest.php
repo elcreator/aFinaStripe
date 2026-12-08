@@ -80,7 +80,7 @@ it('records a Dashboard refund of one period on that period\'s order only (webho
         ->and(stripeReceiptStatuses())->toBe(['done', 'done', 'done'])
         ->and(stripeRequestLines($this->http))->toBe(['GET /v1/payment_intents/pi_3FakePeriod2', 'GET /v1/invoice_payments'])
         ->and($this->http->requests[1]['params'])->toBe([
-            'payment' => ['type' => 'payment_intent', 'payment_intent' => 'pi_3FakePeriod2'], 'expand' => ['data.invoice'], 'limit' => 10,
+            'payment' => ['type' => 'payment_intent', 'payment_intent' => 'pi_3FakePeriod2'], 'expand' => ['data.invoice'], 'limit' => 100,
         ])
         ->and($refunded)->toHaveCount(1)
         ->and($refunded[0])->toMatchArray(['payment_id' => $this->second->uuid, 'amount_minor' => 1490])
@@ -88,6 +88,23 @@ it('records a Dashboard refund of one period on that period\'s order only (webho
         ->and((int) stripeInvoicePaymentRow('in_1FakePeriod2')->refunded_minor)->toBe(1490)
         ->and((int) stripeInvoicePaymentRow('in_1FakePeriod1')->refunded_minor)->toBe(0)
         ->and(DB::table('afina_refunds')->value('provider_refund_id'))->toBe('re_3FakeDash2');
+});
+
+it('pages the invoice payments to the end before deciding, linking an invoice of ours on a later page', function () {
+    $foreign = stripeInvoice('in_1FakeOther', 'pi_3FakePeriod2');
+    $foreign['parent']['subscription_details']['metadata'] = [];
+    $this->http->reply(['id' => 'pi_3FakePeriod2', 'object' => 'payment_intent', 'livemode' => false, 'metadata' => []])
+        ->reply(['object' => 'list', 'has_more' => true, 'data' => [['id' => 'inpay_FakeOther', 'invoice' => $foreign]
+            + stripeInvoicePayment('in_1FakeOther', 'pi_3FakePeriod2', 1490)]])
+        ->reply(['object' => 'list', 'has_more' => false, 'data' => [['invoice' => stripeInvoice('in_1FakePeriod2', 'pi_3FakePeriod2')]
+            + stripeInvoicePayment('in_1FakePeriod2', 'pi_3FakePeriod2', 1490)]]);
+
+    stripeDeliver(stripeEvent('evt_re_dash', 'refund.created', stripeDashboardRefund()));
+
+    expect(stripeRequestLines($this->http))->toBe(['GET /v1/payment_intents/pi_3FakePeriod2', 'GET /v1/invoice_payments', 'GET /v1/invoice_payments'])
+        ->and($this->http->requests[2]['params']['starting_after'])->toBe('inpay_FakeOther')
+        ->and(stripeRefundedPayloads())->toHaveCount(1)
+        ->and(stripeRefundedPayloads()[0]['allocations'][0])->toMatchArray(['order_local_id' => '902']);
 });
 
 it('ignores a Dashboard refund of a PaymentIntent that pays no invoice of ours', function (bool $listed) {
@@ -122,9 +139,13 @@ it('quarantines a Dashboard refund it cannot link for sure', function (Closure $
         ['invoice' => stripeInvoice('in_1FakePeriod1', 'pi_3FakePeriod2')] + stripeInvoicePayment('in_1FakePeriod1', 'pi_3FakePeriod2', 1490),
         ['invoice' => stripeInvoice('in_1FakePeriod2', 'pi_3FakePeriod2')] + stripeInvoicePayment('in_1FakePeriod2', 'pi_3FakePeriod2', 1490),
     ]]), 'invalid_event'],
-    'a list cut short' => [fn (FakeStripeHttp $h) => $h->reply(['object' => 'list', 'has_more' => true, 'data' => [
-        ['invoice' => stripeInvoice('in_1FakePeriod2', 'pi_3FakePeriod2')] + stripeInvoicePayment('in_1FakePeriod2', 'pi_3FakePeriod2', 1490),
-    ]]), 'invalid_event'],
+    'more pages than the bound' => [function (FakeStripeHttp $h) {
+        for ($i = 0; $i < 10; $i++) {
+            $h->reply(['object' => 'list', 'has_more' => true, 'data' => [['id' => 'inpay_FakeOther' . $i,
+                'invoice' => stripeInvoice('in_1FakeOther' . $i, 'pi_3FakePeriod2', ['parent' => null])] + stripeInvoicePayment('in_1FakeOther' . $i, 'pi_3FakePeriod2', 1490)]]);
+        }
+    }, 'invalid_event'],
+    'a malformed page' => [fn (FakeStripeHttp $h) => $h->reply(['object' => 'list', 'has_more' => true, 'data' => []]), 'invalid_event'],
     'a key without read access to invoices' => [fn (FakeStripeHttp $h) => $h->reply(stripeError('invalid_request_error',
         'The provided key does not have the required permissions for this endpoint.'), 403), 'invoice_read_forbidden'],
 ]);
