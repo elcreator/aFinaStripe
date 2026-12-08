@@ -1,10 +1,10 @@
 <?php
 
 use Carbon\Carbon;
-use Elcreator\aFina\Finance\Refunds\PaymentRefunder;
 use Elcreator\aFina\Finance\Refunds\RefundQueries;
 use Elcreator\aFina\Finance\Refunds\RefundStatus;
 use Elcreator\aFina\Finance\Subscriptions\SubscriptionInvoices;
+use Elcreator\aFina\Finance\Webhooks\ReceiptQuarantine;
 use Elcreator\aFinaStripe\aFinaStripeServiceProvider;
 use Elcreator\aFinaStripe\StripeProvider;
 use Illuminate\Support\Facades\DB;
@@ -364,7 +364,7 @@ it('sends in manual mode a site refund of another amount than the held Dashboard
         ->and(stripeRefundPosts($this->http)[0]['params']['amount'])->toBe(300);
 });
 
-it('sends nothing in webhook mode while a Dashboard refund awaits its webhook, which records it once', function (array $recorded, int $dashboard, int $site) {
+it('refuses in webhook mode, unreserved, a site refund asked while a Dashboard refund awaits its webhook', function (array $recorded, int $dashboard, int $site) {
     foreach ($recorded as $n => $amount) {
         stripeDashboardDeliver('evt_re_rec' . $n, ['id' => 're_3FakeRec' . $n, 'amount' => $amount]);
     }
@@ -381,29 +381,84 @@ it('sends nothing in webhook mode while a Dashboard refund awaits its webhook, w
 
     $outcome = stripeRefund($this->second->uuid, $site, 'refund/period/902/site');
 
-    expect($outcome->status)->toBe(RefundStatus::UNKNOWN)
+    expect($outcome->status)->toBe(RefundStatus::FAILED)
+        ->and($outcome->errorCode)->toBe('dashboard_refund_unrecorded')
+        ->and(stripeRefundRow($outcome->refundId)->status)->toBe(RefundStatus::FAILED)
         ->and(stripeRequestLines($this->http))->toBe(['GET /v1/refunds', 'GET /v1/payment_intents/pi_3FakePeriod2'])
         ->and(stripeRefundedEvents())->toHaveCount(count($recorded));
 
     stripeDashboardDeliver('evt_re_dash', ['amount' => $dashboard]);
 
-    // The webhook recorded it; once its window is over the site refund is found never sent, and its reservation goes.
-    Carbon::setTestNow(Carbon::now()->addMinutes(20));
-    $this->http->reply(stripeRefundList($listed));
-    $retry = stripeRefund($this->second->uuid, $site, 'refund/period/902/site');
-
-    expect($retry->refundId)->toBe($outcome->refundId)
-        ->and($retry->status)->toBe(RefundStatus::FAILED)
-        ->and($retry->errorCode)->toBe(PaymentRefunder::NOT_RECEIVED)
-        ->and(stripeRefundPosts($this->http))->toBe([])
-        ->and(stripeAdoptions($this->http))->toBe([])
-        ->and(stripeRefundedEvents())->toHaveCount(count($recorded) + 1)
+    expect(stripeRefundedEvents())->toHaveCount(count($recorded) + 1)
         ->and((int) stripeInvoicePaymentRow('in_1FakePeriod2')->refunded_minor)->toBe($before + $dashboard);
+
+    // Once the Dashboard refund shows, a refund on top of it is a deliberate new one.
+    $this->http->reply(stripeRefundList($listed))->reply(stripePeriodIntent())
+        ->replyUsing(fn () => stripeRefundFor($this->http, ['id' => 're_3FakeSite']));
+    $again = stripeRefund($this->second->uuid, $site, 'refund/period/902/again');
+
+    expect($again->status)->toBe(RefundStatus::CONFIRMED)
+        ->and($again->providerRefundId)->toBe('re_3FakeSite')
+        ->and(stripeRefundPosts($this->http))->toHaveCount(1)
+        ->and(stripeAdoptions($this->http))->toBe([]);
 })->with([
     'the same partial amount' => [[], 745, 745],
     'another amount' => [[], 500, 300],
     'a second partial next to a recorded one' => [[500], 300, 300],
 ]);
+
+it('records nothing in manual mode from a replayed held receipt, and the site refund adopts the Dashboard refund once', function () {
+    stripeDashboardMode(StripeProvider::DASHBOARD_MANUAL);
+    stripeDashboardDeliver('evt_re_dash', ['amount' => 745]);
+    $receipt = (int) DB::table('afina_finance_webhook_receipts')->where('status', 'quarantined')->value('id');
+    $quarantine = $this->app->make(ReceiptQuarantine::class);
+
+    expect($quarantine->replay($receipt, 'test'))->toBe(['status' => 'quarantined', 'code' => 'dashboard_refund_held'])
+        ->and(stripeRefundJournal())->toBe([]);
+
+    $this->http->reply(stripeRefundList([stripeDashboardRefund(['amount' => 745])]))
+        ->reply(stripePeriodIntent())
+        ->replyUsing(stripeAdoptedReply($this->http, ['amount' => 745]));
+    $outcome = stripeRefund($this->second->uuid, 745, 'refund/period/902/half');
+
+    // A replay after the adoption still records nothing: the stored event has no aFina metadata.
+    expect($quarantine->replay($receipt, 'test'))->toBe(['status' => 'quarantined', 'code' => 'dashboard_refund_held'])
+        ->and($outcome->status)->toBe(RefundStatus::CONFIRMED)
+        ->and($outcome->providerRefundId)->toBe('re_3FakeDash2')
+        ->and(stripeRefundJournal())->toHaveCount(1)
+        ->and(stripeRefundedEvents())->toHaveCount(1)
+        ->and((int) stripeInvoicePaymentRow('in_1FakePeriod2')->refunded_minor)->toBe(745);
+});
+
+it('records no money in manual mode from a Dashboard refund that has not succeeded', function (string $status) {
+    stripeDashboardMode(StripeProvider::DASHBOARD_MANUAL);
+    stripeDashboardDeliver('evt_re_dash', ['status' => $status], $status === 'failed' ? 'refund.failed' : 'refund.updated');
+
+    expect(stripeQuarantineReasons())->toBe([])
+        ->and(stripeReceiptStatuses())->toBe(['done', 'done', 'done'])
+        ->and(stripeRefundJournal())->toBe([]);
+})->with(['pending', 'failed', 'canceled']);
+
+it('still reports in manual mode the failure of a Dashboard refund recorded before, for an operator', function () {
+    stripeDashboardDeliver('evt_re_dash', ['amount' => 745]);
+    stripeDashboardMode(StripeProvider::DASHBOARD_MANUAL);
+    stripeDashboardDeliver('evt_re_dash_f', ['amount' => 745, 'status' => 'failed'], 'refund.failed');
+
+    expect(stripeQuarantineReasons())->toBe(['refund_reversed'])
+        ->and(stripeRefundedEvents())->toHaveCount(1);
+});
+
+it('applies the Dashboard refund mode when a receipt is processed, not when it arrived', function () {
+    stripeDashboardMode(StripeProvider::DASHBOARD_MANUAL);
+    stripeDashboardDeliver('evt_re_dash', ['amount' => 745]);
+    $receipt = (int) DB::table('afina_finance_webhook_receipts')->where('status', 'quarantined')->value('id');
+
+    stripeDashboardMode(StripeProvider::DASHBOARD_WEBHOOK);
+
+    expect($this->app->make(ReceiptQuarantine::class)->replay($receipt, 'test'))->toBe(['status' => 'done', 'code' => null])
+        ->and(stripeRefundedPayloads())->toHaveCount(1)
+        ->and(stripeRefundedPayloads()[0])->toMatchArray(['amount_minor' => 745, 'provider_ref' => 're_3FakeDash2']);
+});
 
 it('looks again in webhook mode after Stripe\'s charge_already_refunded and refuses, leaving the Dashboard refund to its webhook', function () {
     $this->http->reply(stripeRefundList([]))

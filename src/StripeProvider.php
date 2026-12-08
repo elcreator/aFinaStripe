@@ -372,7 +372,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      * first (settledRefund()): a refund already carrying this refund's uuid is the answer; in manual mode an
      * unrecorded Dashboard refund of exactly this amount is adopted; what Stripe still holds (received minus
      * succeeded and pending refunds) must cover the amount, else it is refused (`already_refunded`,
-     * `refund_exceeds_remaining`) without a POST; in webhook mode an unrecorded Dashboard refund sends nothing.
+     * `refund_exceeds_remaining`) without a POST; in webhook mode an unrecorded Dashboard refund is refused
+     * (`dashboard_refund_unrecorded`) without a POST.
      * A failure of these reads sends nothing, so it refuses. Stripe's `charge_already_refunded` is reconciled the
      * same way, never left as an error that invites another try.
      */
@@ -437,8 +438,9 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      * this refund's answer. An unmarked refund missing from that list is unrecorded:
      * - manual mode: its webhook is held, so the unrecorded refund of exactly this amount (the oldest of equal ones) is
      *   adopted, whatever Stripe still covers; another amount is not this refund;
-     * - webhook mode: its webhook is on its way, so nothing is sent and the answer is unknown. The webhook records it,
-     *   and this refund ends as not received; a site refund wanted on top of it is asked again once it shows.
+     * - webhook mode: its webhook is on its way, so nothing is sent and the refund is refused
+     *   (`dashboard_refund_unrecorded`); the webhook records it, and a site refund wanted on top of it is asked again
+     *   once it shows.
      */
     private function settledRefund(StripeClient $client, RefundRequest $request): ?RefundResult
     {
@@ -496,7 +498,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         }
 
         if ($unrecorded !== [] && $this->dashboardRefunds === self::DASHBOARD_WEBHOOK) {
-            return RefundResult::unknown();
+            throw new BillingRejection('dashboard_refund_unrecorded');
         }
 
         return null;
@@ -1184,7 +1186,9 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
             $refundRef = $r['refund_ref'] ?? null;
 
-            // Made outside aFina: in manual mode it waits for the operator, and a site refund of it adopts it.
+            // Made outside aFina. In manual mode the site refund that adopts it is the only way it is recorded, so a
+            // succeeded one is held, on a replay too; a pending one gives no fact anyway, and a failure records no money.
+            // The mode is this process's setting when the receipt is processed, not when it arrived.
             if ($refundRef === null && $status === 'succeeded' && $this->dashboardRefunds === self::DASHBOARD_MANUAL) {
                 throw new QuarantineException('dashboard_refund_held');
             }

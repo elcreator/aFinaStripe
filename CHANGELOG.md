@@ -14,10 +14,14 @@ tags and pull requests.
   that aFina has already recorded is never adopted. aFina is asked again right before the
   adoption. If it cannot confirm the refund is still unrecorded, nothing is written and the
   refund is left `unknown`. The refusal `dashboard_refund_unconfirmed` is gone.
+- `refunds.dashboard = manual`: a refund without aFina metadata is never recorded from a webhook,
+  a replayed held receipt included; only the site refund that adopts it records it.
 - `refunds.dashboard = webhook`: a site refund asked while a Dashboard refund's webhook is still
-  unprocessed sends nothing and is left `unknown`. The webhook records the Dashboard refund, and
-  the site refund ends as `not_received` once its window is over. Before, a site refund of the
-  same partial amount was sent as a second refund. A full Dashboard refund is no longer adopted
+  unprocessed sends nothing and fails at once as `dashboard_refund_unrecorded`, keeping nothing
+  reserved; the webhook records the Dashboard refund. Before, a site refund of the same partial
+  amount was sent as a second refund.
+- The mode is read when a receipt is processed. Switching it while refunds are in flight is unsafe
+  until aFina claims each Stripe refund atomically. A full Dashboard refund is no longer adopted
   in this mode: the site refund is refused as `already_refunded`.
 - A refund carrying this refund's metadata whose id aFina holds under another refund is never
   answered as this refund, by `refund()` or by `findRefund()`.

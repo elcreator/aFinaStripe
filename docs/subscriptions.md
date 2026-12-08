@@ -99,7 +99,7 @@ A refund of a period made in the Stripe Dashboard is linked through the invoice 
 `cms.settings.aFinaStripe.refunds.dashboard` = `webhook` (the default) it is recorded at once and
 `PaymentRefunded` names that period's order only; with `manual` it is held for the operator, and refunding that
 period on the site with the same amount, partial or full, adopts it instead of refunding twice. Either way a
-site refund never returns money Stripe has already returned, and in `webhook` mode nothing is sent while a
+site refund never returns money Stripe has already returned, and in `webhook` mode a site refund is refused while a
 Dashboard refund's webhook is still unprocessed. See [Dashboard refunds](refunds.md#dashboard-refunds).
 
 ## Restricted key
