@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to this package are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Earlier releases are described by their
+tags and pull requests.
+
+## [Unreleased]
+
+### Changed
+
+- Requires aFina 0.1.10, which tells the provider which refunds of a payment it has already recorded,
+  links each Stripe refund to one aFina refund, and reserves pending refunds made outside aFina.
+- `refunds.dashboard = manual`: a site refund adopts the held Dashboard refund of exactly its
+  amount, partial or full. If several have that amount, the oldest goes first. A Stripe refund
+  that aFina has already recorded is never adopted. aFina is asked again right before the
+  adoption. If it cannot confirm the refund is still unrecorded, nothing is written and the
+  refund is left `unknown`. The refusal `dashboard_refund_unconfirmed` is gone.
+- `refunds.dashboard = manual`: a refund without aFina metadata is never recorded from a webhook,
+  a replayed held receipt included; only the site refund that adopts it records it.
+- `refunds.dashboard = webhook`: a site refund asked while a Dashboard refund's webhook is still
+  unprocessed sends nothing and fails at once as `dashboard_refund_unrecorded`, keeping nothing
+  reserved; the webhook records the Dashboard refund. Before, a site refund of the same partial
+  amount was sent as a second refund.
+- `refunds.dashboard = webhook`: a pending Dashboard refund (SEPA) is reported as a pending refund, so
+  aFina reserves its amount until Stripe settles it and site refunds of the rest go out.
+- The mode is read when a receipt is processed. An adoption that loses the race to a webhook
+  recording the same Stripe refund ends as `refund_recorded_elsewhere`, with the money recorded once. A full Dashboard refund is no longer adopted
+  in this mode: the site refund is refused as `already_refunded`.
+- A refund carrying this refund's metadata whose id aFina holds under another refund is answered
+  `RefundResult::recordedElsewhere()` by `refund()` and `findRefund()`, which releases this refund.

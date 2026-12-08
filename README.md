@@ -11,7 +11,8 @@ reach your server. Money is recorded only from verified Stripe webhooks.
   debit, and paying again while it is processing creates no second debit.
 - Exactly one capture and one refund per Stripe object, however often, late or out of order the
   webhooks arrive.
-- Full and partial refunds from aFina, including refunds made in the Stripe Dashboard.
+- Full and partial refunds from aFina, including refunds made in the Stripe Dashboard: recorded
+  from their webhooks, or held and adopted by the site refund of the same amount, never sent twice.
 - Subscriptions through Stripe Billing for aFina's recurring contract: hosted Checkout, upgrades now
   with an invoiced proration, downgrades that Stripe applies at the period end, cancel and resume,
   and one aFina payment per paid invoice, so each period can be refunded on its own.
@@ -24,7 +25,7 @@ reach your server. Money is recorded only from verified Stripe webhooks.
 
 - PHP 8.3+ with `ext-json`
 - Evolution CMS 3.5.9+
-- aFina (`elcreator/afina`) 0.1.8 or later with its Finance layer, and the CMS scheduler running
+- aFina (`elcreator/afina`) 0.1.10 or later with its Finance layer, and the CMS scheduler running
   every minute (see "Scheduled tasks" in aFina's README)
 - A Stripe account
 - Optional: sCommerce, to offer the methods at checkout
@@ -73,6 +74,7 @@ composer require elcreator/afinastripe
 - [A create that timed out](docs/recovery.md): how a lost Checkout Session is found again.
 - [Testing against stripe-mock](docs/testing.md): running the suite without Stripe.
 - [Videos](docs/videos.md): checkout and payments on a real shop.
+- [Changelog](CHANGELOG.md): what changed in each release.
 
 ## Videos
 

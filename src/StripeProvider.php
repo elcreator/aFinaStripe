@@ -30,6 +30,8 @@ use Elcreator\aFina\Finance\Data\WebhookRequest;
 use Elcreator\aFina\Finance\Data\ScopedCredentials;
 use Elcreator\aFina\Finance\FinanceException;
 use Elcreator\aFina\Finance\Payments\QuarantineException;
+use Elcreator\aFina\Finance\Refunds\RefundQueries;
+use Elcreator\aFina\Finance\Refunds\RefundStatus;
 use Elcreator\aFina\Finance\Webhooks\WebhookVerificationException;
 use Elcreator\aFina\Operations\OperationContext;
 use Elcreator\aFina\Operations\Recovery;
@@ -122,7 +124,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     /** Dashboard refunds (no aFina metadata) of a payment of ours are recorded from their webhooks. */
     public const DASHBOARD_WEBHOOK = 'webhook';
 
-    /** Dashboard refunds are held for the operator; a refund made later on the site adopts one of the same amount. */
+    /** Dashboard refunds are held for the operator; a refund made later on the site adopts an unrecorded one of the same amount. */
     public const DASHBOARD_MANUAL = 'manual';
 
     /** Refund statuses that take money off the PaymentIntent, or may still do so. */
@@ -137,9 +139,10 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      * @param int $leaseSeconds the kernel runner's operation lease: how long after its record time an attempt may still be sent
      * @param string $dashboardRefunds `cms.settings.aFinaStripe.refunds.dashboard`: DASHBOARD_WEBHOOK or DASHBOARD_MANUAL;
      *        anything else is manual, so nothing is applied that the setting did not ask for
+     * @param RefundQueries|null $refunds the kernel's refunds of a payment, asked again right before an adoption; null reads the default connection
      */
     public function __construct(private ?ClientInterface $http = null, private int $leaseSeconds = self::DEFAULT_LEASE_SECONDS,
-        string $dashboardRefunds = self::DASHBOARD_WEBHOOK)
+        string $dashboardRefunds = self::DASHBOARD_WEBHOOK, private ?RefundQueries $refunds = null)
     {
         $this->dashboardRefunds = $dashboardRefunds === self::DASHBOARD_WEBHOOK ? self::DASHBOARD_WEBHOOK : self::DASHBOARD_MANUAL;
     }
@@ -366,9 +369,11 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      * A Refund object carries no livemode, so test/live and the account are checked before anything is sent.
      *
      * Refunds also happen in the Stripe Dashboard, so the PaymentIntent's refunds and the PaymentIntent are read
-     * first (settledRefund()): a refund already carrying this refund's uuid is the answer; a Dashboard refund proven
-     * unrecorded is adopted; what Stripe still holds (received minus succeeded and pending refunds) must cover the
-     * amount, else it is refused (`already_refunded`, `refund_exceeds_remaining`) without a POST.
+     * first (settledRefund()): a refund already carrying this refund's uuid is the answer; in manual mode an
+     * unrecorded Dashboard refund of exactly this amount is adopted; what Stripe still holds (received minus
+     * succeeded and pending refunds) must cover the amount, else it is refused (`already_refunded`,
+     * `refund_exceeds_remaining`) without a POST; in webhook mode an unrecorded Dashboard refund is refused
+     * (`dashboard_refund_unrecorded`) without a POST.
      * A failure of these reads sends nothing, so it refuses. Stripe's `charge_already_refunded` is reconciled the
      * same way, never left as an error that invites another try.
      */
@@ -428,26 +433,30 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     /**
      * What Stripe already holds for this refund, or null when a new refund may be sent; BillingRejection when it may not.
      *
-     * Refunds carrying aFina metadata are known to the kernel (recorded, or reserved while in flight). One without it
-     * was made outside aFina; whether the kernel recorded it from its webhook cannot be asked here (kernel gap), so it
-     * is adopted only when that is proven: Stripe can no longer cover the amount the kernel still allows, so some
-     * refund is unrecorded, and the only unmarked refund has exactly this amount. In manual mode an unmarked refund
-     * of this amount that Stripe could still cover next to a new one is refused (`dashboard_refund_unconfirmed`)
-     * rather than guessed either way; in webhook mode it is taken as recorded by its webhook.
+     * A refund with aFina metadata is known to the kernel (recorded, or reserved while in flight). One without it was
+     * made outside aFina, and it is recorded when its id is in RefundRequest::$recordedRefundRefs; such an id is never
+     * this refund's answer. An unmarked refund missing from that list is unrecorded:
+     * - manual mode: its webhook is held, so the unrecorded refund of exactly this amount (the oldest of equal ones) is
+     *   adopted, whatever Stripe still covers; another amount is not this refund;
+     * - webhook mode: its webhook is on its way, so nothing is sent and the refund is refused
+     *   (`dashboard_refund_unrecorded`); the webhook records it, and a site refund wanted on top of it is asked again
+     *   once it shows.
      */
     private function settledRefund(StripeClient $client, RefundRequest $request): ?RefundResult
     {
         $amount = StripeAmount::toStripe($request->money);
         $currency = strtolower($request->money->currency);
         $counted = 0;
-        $unmarked = [];
+        $unrecorded = [];
 
         foreach ($this->allRefunds($client, $request->captureRef) as $refund) {
             $status = $refund['status'] ?? null;
             $mark = $refund['metadata'][self::META_REFUND] ?? null;
 
             if ($mark === $request->refundId) {
-                return self::refundResult($refund);
+                // Adopted while the kernel recorded it under another refund: this refund returned no money of its own.
+                return is_string($refund['id'] ?? null) && in_array($refund['id'], $request->recordedRefundRefs, true)
+                    ? RefundResult::recordedElsewhere($refund['id']) : self::refundResult($refund);
             }
 
             if (!in_array($status, self::REFUND_STATUSES, true) || !is_int($refund['amount'] ?? null) || !is_string($refund['id'] ?? null)) {
@@ -464,8 +473,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
             $counted += $refund['amount'];
 
-            if ($mark === null) {
-                $unmarked[] = $refund;
+            if ($mark === null && !in_array($refund['id'], $request->recordedRefundRefs, true)) {
+                $unrecorded[] = $refund;
             }
         }
 
@@ -476,19 +485,21 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             throw new BillingRejection('capture_not_refundable');
         }
 
+        $same = array_values(array_filter($unrecorded, static fn ($r) => $r['amount'] === $amount));
+
+        if ($same !== [] && $this->dashboardRefunds === self::DASHBOARD_MANUAL) {
+            // The list is newest first; equal refunds are interchangeable, and the next site refund takes the next one.
+            return $this->adopt($client, $request, end($same));
+        }
+
         $remaining = $received - $counted;
-        $same = array_values(array_filter($unmarked, static fn ($r) => $r['amount'] === $amount));
 
         if ($remaining < $amount) {
-            if (count($unmarked) === 1 && count($same) === 1) {
-                return $this->adopt($client, $request, $same[0]);
-            }
-
             throw new BillingRejection($remaining <= 0 ? 'already_refunded' : 'refund_exceeds_remaining');
         }
 
-        if ($same !== [] && $this->dashboardRefunds === self::DASHBOARD_MANUAL) {
-            throw new BillingRejection('dashboard_refund_unconfirmed');
+        if ($unrecorded !== [] && $this->dashboardRefunds === self::DASHBOARD_WEBHOOK) {
+            throw new BillingRejection('dashboard_refund_unrecorded');
         }
 
         return null;
@@ -496,11 +507,16 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
     /**
      * Puts this refund's metadata on a refund made outside aFina, under its own step key, and answers with it. The
-     * write may land even when its answer is lost: that is UNKNOWN (findRefund() then finds the metadata), and only
-     * Stripe's refusal refuses.
+     * kernel is asked again first (stillUnrecorded()); when that cannot prove the refund is still nobody's, the answer
+     * is UNKNOWN and nothing is written. The write may land even when its answer is lost: that is UNKNOWN too
+     * (findRefund() then finds the metadata), and only Stripe's refusal refuses.
      */
     private function adopt(StripeClient $client, RefundRequest $request, array $refund): RefundResult
     {
+        if (!$this->stillUnrecorded($request, $refund)) {
+            return RefundResult::unknown();
+        }
+
         try {
             $adopted = $client->refunds->update((string) $refund['id'],
                 ['metadata' => [self::META_REFUND => $request->refundId, self::META_PAYMENT => $request->paymentId]],
@@ -512,6 +528,35 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         }
 
         return self::refundResult($adopted->toArray());
+    }
+
+    /**
+     * The kernel's refunds of the payment, read again right before an adoption: a webhook may have recorded the
+     * Dashboard refund since the request was built. True only when this refund is listed, no other refund names
+     * the Stripe refund, and no other refund of the same amount without a Stripe id (one that may be adopting it
+     * right now) holds money. A failed read is false.
+     */
+    private function stillUnrecorded(RefundRequest $request, array $refund): bool
+    {
+        try {
+            $records = ($this->refunds ?? new RefundQueries())->forPayment($request->paymentId);
+        } catch (\Throwable) {
+            return false;
+        }
+
+        $listed = false;
+
+        foreach ($records as $record) {
+            if ($record->uuid === $request->refundId) {
+                $listed = true;
+            } elseif ($record->providerRefundId === $refund['id']
+                || ($record->providerRefundId === null && $record->status !== RefundStatus::FAILED
+                    && $record->amountMinor === $request->money->amount_minor && $record->currency === $request->money->currency)) {
+                return false;
+            }
+        }
+
+        return $listed;
     }
 
     /** @return list<array> every refund of a PaymentIntent, newest first; BillingRejection when the list cannot be read in full */
@@ -576,7 +621,9 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                     $last = $refund['id'] ?? null;
 
                     if (($refund['metadata'][self::META_REFUND] ?? null) === $request->refundId) {
-                        return self::refundResult($refund);
+                        // Recorded under another refund (adopted in a race): this refund returned no money of its own.
+                        return is_string($last) && in_array($last, $request->recordedRefundRefs, true)
+                            ? RefundResult::recordedElsewhere($last) : self::refundResult($refund);
                     }
                 }
 
@@ -1141,7 +1188,9 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
             $refundRef = $r['refund_ref'] ?? null;
 
-            // Made outside aFina: in manual mode it waits for the operator, and a site refund of it adopts it.
+            // Made outside aFina. In manual mode the site refund that adopts it is the only way it is recorded, so a
+            // succeeded one is held, on a replay too; a pending one gives no fact, and a failure records no money.
+            // The mode is this process's setting when the receipt is processed, not when it arrived.
             if ($refundRef === null && $status === 'succeeded' && $this->dashboardRefunds === self::DASHBOARD_MANUAL) {
                 throw new QuarantineException('dashboard_refund_held');
             }
@@ -1154,11 +1203,16 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 'invoice' => $invoice,
             ], static fn ($v) => $v !== null && $v !== '');
 
+            $money = static fn () => (is_int($r['amount'] ?? null) && is_string($r['currency'] ?? null) ? StripeAmount::fromStripe($r['amount'], $r['currency']) : null)
+                ?? throw new FinanceException('The Stripe refund amount is not representable.');
+
             if ($status === 'succeeded') {
-                $money = is_int($r['amount'] ?? null) && is_string($r['currency'] ?? null) ? StripeAmount::fromStripe($r['amount'], $r['currency']) : null;
                 $facts[] = new ProviderFact(FactKind::REFUND, $r['refund'], $intent, is_string($ref) ? $ref : null,
-                    $money ?? throw new FinanceException('The Stripe refund amount is not representable.'),
-                    $at, '', $evidence, (string) ($r['refund_reason'] ?? ''), $refundRef, $intent);
+                    $money(), $at, '', $evidence, (string) ($r['refund_reason'] ?? ''), $refundRef, $intent);
+            } elseif (($status === 'pending' || $status === 'requires_action') && $refundRef === null && $this->dashboardRefunds === self::DASHBOARD_WEBHOOK) {
+                // A Dashboard refund still on its way (SEPA takes days): aFina reserves its amount until its outcome arrives.
+                $facts[] = new ProviderFact(FactKind::REFUND_PENDING, $r['refund'], $intent, is_string($ref) ? $ref : null,
+                    $money(), $at, '', $evidence, '', null, $intent);
             } elseif ($status === 'failed' || $status === 'canceled') {
                 $facts[] = new ProviderFact(FactKind::REFUND_FAILED, $r['refund'], $intent, is_string($ref) ? $ref : null, null, $at, '', $evidence,
                     self::refundFailure($status, $r['reason'] ?? null), $refundRef, $intent);

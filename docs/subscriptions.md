@@ -98,10 +98,9 @@ invoice's PaymentIntent and leaves the other periods untouched. See [Refunds](re
 A refund of a period made in the Stripe Dashboard is linked through the invoice its PaymentIntent paid. With
 `cms.settings.aFinaStripe.refunds.dashboard` = `webhook` (the default) it is recorded at once and
 `PaymentRefunded` names that period's order only; with `manual` it is held for the operator, and refunding that
-period on the site adopts it instead of refunding twice. Either way a site refund never returns money Stripe has
-already returned. In `manual` mode a partial Dashboard refund of a period cannot be recorded yet: the site
-refund of the same amount is refused as `dashboard_refund_unconfirmed` until aFina can report which refunds it
-recorded (kernel card K49, then F10). See [Dashboard refunds](refunds.md#dashboard-refunds).
+period on the site with the same amount, partial or full, adopts it instead of refunding twice. Either way a
+site refund never returns money Stripe has already returned, and in `webhook` mode a site refund is refused while a
+Dashboard refund's webhook is still unprocessed. See [Dashboard refunds](refunds.md#dashboard-refunds).
 
 ## Restricted key
 
