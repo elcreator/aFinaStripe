@@ -56,42 +56,59 @@ What happens next is the setting `cms.settings.aFinaStripe.refunds.dashboard` (d
 
 | Value | A Dashboard refund | A later refund of the same money on the site |
 |---|---|---|
-| `webhook` (default) | recorded at once on its payment, without an aFina operation: `PaymentRefunded` for that payment's order, for a subscription the order of that period only | refused as `already_refunded` or `refund_exceeds_remaining` when Stripe can no longer cover it |
-| `manual` | held: the event's receipt is quarantined as `dashboard_refund_held`, the order is untouched | adopts the Dashboard refund instead of sending a second one |
+| `webhook` (default) | recorded at once on its payment, without an aFina operation: `PaymentRefunded` for that payment's order, for a subscription the order of that period only | refused as `already_refunded` or `refund_exceeds_remaining` when Stripe can no longer cover it; not sent while the Dashboard refund's webhook is still unprocessed |
+| `manual` | held: the event's receipt is quarantined as `dashboard_refund_held`, the order is untouched | adopts the held Dashboard refund of exactly that amount, partial or full, instead of sending a second one |
 
 Any other value acts as `manual`. The default is `webhook`: the money is already back with the
 customer, so the order should say so without waiting for someone to repeat the refund on the site,
 and the payment of one period carries it to that period's order only.
 
 Before every refund from the site, in both modes, the provider compares what Stripe holds with
-the request:
+the request and with the refunds aFina has already recorded for the payment, which aFina hands to
+the provider with each refund:
 
 - A refund already carrying this refund's id is the answer; nothing is sent again.
-- A refund with aFina metadata is known to aFina. One without it was made outside aFina, and
-  whether aFina already recorded it from its webhook cannot be asked of aFina yet. So it is adopted
-  only when that is proven: Stripe can no longer cover the requested amount, and the only refund
-  without aFina metadata has exactly that amount. Adopting puts this refund's metadata on it
-  (`POST /v1/refunds/{id}` under its own `Idempotency-Key`), so its later events link to it.
+- A refund with aFina metadata is known to aFina. A refund without it was made outside aFina. It
+  is recorded when aFina holds its id, from its webhook or from an earlier adoption, and
+  unrecorded otherwise. A recorded refund is never taken as the answer to another refund.
+- In `manual` mode the unrecorded refund of exactly the requested amount, partial or full, is
+  adopted. If several have that amount, the oldest is adopted, and the next site refund of that
+  amount takes the next one. An unrecorded refund of another amount is not this refund. Adopting
+  puts this refund's metadata on the Stripe refund (`POST /v1/refunds/{id}` under its own
+  `Idempotency-Key`), so its later events link to it.
+- Right before adopting, the provider asks aFina again. Nothing is written and the refund is left
+  `unknown` when a webhook has recorded the Stripe refund meanwhile, when aFina's refunds cannot be
+  read, or when another site refund of the same amount is still open without a Stripe id. An
+  `unknown` refund that was never sent ends as `not_received` once its window is over, and the
+  manager can ask again.
 - Otherwise the amount must fit what Stripe still holds: the amount received minus succeeded,
   pending and `requires_action` refunds. An unknown refund status or another currency refuses.
-- In `manual` mode a refund without aFina metadata of the requested amount, next to which Stripe
-  could still cover a new refund, is refused as `dashboard_refund_unconfirmed`: it may be the held
-  Dashboard refund or one recorded earlier, and guessing would either refund twice or confirm a
-  refund that moved no money. A partial Dashboard refund followed by a site refund of the same
-  amount ends here. In `webhook` mode such a refund is taken as recorded by its webhook, and a new
-  refund is sent.
+- In `webhook` mode an unrecorded refund means its webhook has not been processed yet. A site
+  refund sent now could return the same money twice, so nothing is sent and the refund is left
+  `unknown`. The webhook records the Dashboard refund, and the site refund ends as `not_received`
+  once its window is over. If a refund on top of the Dashboard refund is wanted, ask again after
+  the Dashboard refund shows on the order.
 
-**Current limits, until aFina can report which refunds it recorded and list held receipts (kernel
-card K49, then aFinaStripe F10):**
+Held refunds are quarantined webhook receipts (`dashboard_refund_held`). aFina lists them on its
+Payments tab and with `php artisan afina:finance-receipts --list`. After a site refund adopts a held
+refund, close its receipt with `--dismiss=<id> --reason="..."`; replaying it in `manual` mode holds
+it again.
 
-- In `manual` mode a partial Dashboard refund cannot be recorded. Its webhook is held, and a site
-  refund of the same amount is refused as `dashboard_refund_unconfirmed`. Only a Dashboard refund
-  that leaves Stripe unable to cover the site refund (for example a full refund of a period) is
-  adopted.
-- A held refund is a quarantined webhook receipt (`dashboard_refund_held`). aFina's admin does not
-  list quarantined receipts yet, and they cannot be replayed or dismissed there.
-- In `webhook` mode a site refund of the same partial amount, made before the Dashboard refund's
-  webhook is processed, is sent as a second refund.
+**Current limits:**
+
+- In `webhook` mode a Dashboard refund is recorded only when it succeeds. While one is still
+  pending (SEPA Direct Debit refunds take days), site refunds of that payment are left `unknown`
+  and end as `not_received`.
+- The same happens in `webhook` mode while a Dashboard refund's webhook is quarantined, for
+  example a receipt held in `manual` mode before a switch to `webhook`. Replay it with
+  `afina:finance-receipts --replay=<id>`. A dismissed receipt cannot be replayed, and an event that
+  never reached the site (refund events not subscribed, or Stripe gave up retrying) has no receipt
+  at all. In those cases, switch to `manual` and refund exactly that amount on the site: the site
+  refund adopts the Dashboard refund.
+- The check right before an adoption narrows, but does not close, the window in which a replayed
+  webhook records the Dashboard refund before Stripe answers the adoption. If that happens, aFina
+  holds the amount twice against the payment. The money moved only once, and an operator corrects
+  the record.
 - Switching from `webhook` to `manual` keeps Dashboard refunds recorded before as they are.
 
 For refunds to settle, subscribe the endpoint to `refund.created`, `refund.updated` and
