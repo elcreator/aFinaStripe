@@ -551,7 +551,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         }
 
         if (StripeBillingEvents::isSubscriptionEvent($event['type'])) {
-            $data = $this->withSchedule($data, $request, $event['livemode']);
+            $data = $this->withFreshSubscription($data, $request, $event['livemode']);
         }
 
         if ($event['type'] === StripeBillingEvents::INVOICE_PAID) {
@@ -573,45 +573,68 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     }
 
     /**
-     * A subscription event names its schedule only by id, so the schedule is read to report the price change it
-     * applies later; without it the state would drop a pending downgrade. Read now, it can be newer than the
-     * event: a released schedule then reports no change, which a later event of the release confirms anyway.
-     * A read failure throws, so the kernel answers 503 and Stripe delivers again.
+     * A subscription event is a snapshot that may arrive late, so the subscription of ours is read again (with its
+     * schedule, for a pending price change) and its state is taken from that read, timed by the response's `Date`:
+     * a delayed event then reports what Stripe holds now and cannot undo a change answered in the same second.
+     * A transport failure or a missing `Date` throws (503, Stripe delivers again); a 404, or an answer that is
+     * another or no longer our subscription, is flagged so normalize() quarantines the event.
      */
-    private function withSchedule(array $data, WebhookRequest $request, bool $livemode): array
+    private function withFreshSubscription(array $data, WebhookRequest $request, bool $livemode): array
     {
         $sub = $data['subscription'] ?? null;
-        $id = is_array($sub) ? ($sub['schedule'] ?? null) : null;
 
-        if (!StripeBillingEvents::ours($sub) || !is_string($id)) {
+        if (!StripeBillingEvents::ours($sub)) {
             return $data;
         }
 
-        $secret = $this->readSecret($request, $livemode, 'read a subscription schedule');
+        $secret = $this->readSecret($request, $livemode, 'read a subscription');
 
         if ($secret === null) {
             return $data;
         }
 
         try {
-            $schedule = StripeBillingEvents::minimalSchedule($this->client($secret)->subscriptionSchedules->retrieve($id)->toArray());
+            $object = $this->client($secret)->subscriptions->retrieve($sub['id'], ['expand' => ['schedule']]);
+        } catch (InvalidRequestException $e) {
+            if ($e->getHttpStatus() === 404) {
+                return ['fresh' => 'unreadable'] + $data;
+            }
+
+            throw new \RuntimeException('The subscription could not be read.');
         } catch (\Throwable) {
-            throw new \RuntimeException('The subscription schedule could not be read.');
+            throw new \RuntimeException('The subscription could not be read.');
         }
 
-        return $data + ['schedule' => $schedule];
+        $observed = StripeBilling::observedAt($object);
+
+        if ($observed === null) {
+            throw new \RuntimeException('Stripe answered the subscription read without its clock.');
+        }
+
+        $raw = $object->toArray();
+        $fresh = StripeBillingEvents::minimalSubscription($raw);
+        $schedule = is_array($raw['schedule'] ?? null) ? StripeBillingEvents::minimalSchedule($raw['schedule']) : null;
+
+        if ($fresh === null || $fresh['id'] !== $sub['id'] || ($raw['livemode'] ?? null) !== $livemode || !StripeBillingEvents::ours($fresh)
+            || ($fresh['schedule'] !== null && $schedule === null)) {
+            return ['fresh' => 'unreadable'] + $data;
+        }
+
+        return ['subscription' => $fresh, 'schedule' => $schedule, 'observed_at' => $observed] + $data;
     }
 
     /**
      * Since API 2025-03-31 an invoice names its PaymentIntent only in `payments`, which events include only on
-     * request; for a paid invoice of ours without them its paid payments are listed once. A read failure throws.
+     * request and may cut short (`has_more`). For a paid invoice of ours without the full list its paid payments
+     * are listed, page by page up to REFUND_LOOKUP_PAGES. A transport failure throws (503); a malformed page or a
+     * list longer than that is flagged so normalize() quarantines the event.
      */
     private function withInvoicePayments(array $data, WebhookRequest $request, bool $livemode): array
     {
         $invoice = $data['invoice'] ?? null;
 
-        if (!StripeBillingEvents::ours($invoice) || $invoice['payments'] !== null || $invoice['legacy_intent'] !== null
-            || !is_int($invoice['amount_paid']) || $invoice['amount_paid'] <= 0) {
+        if (!StripeBillingEvents::ours($invoice) || ($invoice['payments'] !== null && ($invoice['payments_complete'] ?? false) === true)
+            || $invoice['legacy_intent'] !== null || !is_int($invoice['amount_paid']) || $invoice['amount_paid'] <= 0) {
             return $data;
         }
 
@@ -621,18 +644,36 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             return $data;
         }
 
-        try {
-            $list = $this->client($secret)->invoicePayments->all(['invoice' => $invoice['id'], 'status' => 'paid', 'limit' => 10]);
-            $page = $list->toArray();
-        } catch (\Throwable) {
-            throw new \RuntimeException('The payments of an invoice could not be read.');
+        $params = ['invoice' => $invoice['id'], 'status' => 'paid', 'limit' => 100];
+        $payments = [];
+
+        for ($page = 0; $page < self::REFUND_LOOKUP_PAGES; $page++) {
+            try {
+                $list = $this->client($secret)->invoicePayments->all($params)->toArray();
+            } catch (\Throwable) {
+                throw new \RuntimeException('The payments of an invoice could not be read.');
+            }
+
+            $rows = $list['data'] ?? null;
+            $last = is_array($rows) && $rows !== [] ? (end($rows)['id'] ?? null) : null;
+
+            if (!is_array($rows) || !is_bool($list['has_more'] ?? null) || ($list['has_more'] && !is_string($last))) {
+                break;
+            }
+
+            array_push($payments, ...$rows);
+
+            if ($list['has_more'] === false) {
+                $data['invoice']['payments'] = StripeBillingEvents::minimalPayments($payments);
+                $data['invoice']['payments_complete'] = true;
+
+                return $data;
+            }
+
+            $params['starting_after'] = $last;
         }
 
-        if (!is_array($page['data'] ?? null) || ($page['has_more'] ?? null) !== false) {
-            throw new \RuntimeException('The payments of an invoice could not be read in full.');
-        }
-
-        $data['invoice']['payments'] = StripeBillingEvents::minimalPayments($page['data']);
+        $data['invoice']['payments_unreadable'] = true;
 
         return $data;
     }

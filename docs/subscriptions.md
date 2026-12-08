@@ -63,19 +63,23 @@ part of the Stripe Price (for example `tax_behavior=inclusive`).
 
 ## Webhooks
 
-Subscribe the endpoint to the events in [Webhook events](webhooks.md#subscriptions). Each reports what Stripe
-said at the event's time (`created`), never the time it arrived:
+Subscribe the endpoint to the events in [Webhook events](webhooks.md#subscriptions). Times come from Stripe, never
+from the time an event arrived:
 
 - **Subscription events** report the state: `trialing` and `active` are `active`; `past_due`, `unpaid` and
   `paused` are `past_due`; `incomplete` stays `incomplete`; `canceled` and `incomplete_expired` are `canceled`.
-  The period comes from the subscription item. When the subscription has a schedule, the provider reads the
-  schedule once, so a scheduled downgrade is reported as the state's pending change; if it cannot be read, the
-  webhook answers 503 and Stripe retries. aFina keeps the newest state per subscription, whatever order the events
-  arrive in.
+  The period comes from the subscription item. An event is a snapshot that may arrive late, so the provider reads
+  the subscription again with its schedule (`GET /v1/subscriptions/{id}?expand[]=schedule`) and reports that
+  state, timed by the response `Date`. A late event then reports what Stripe holds now and cannot undo a change
+  answered in the same second, and a scheduled downgrade is reported as the state's pending change. A timeout,
+  a Stripe 5xx or an answer without `Date` makes the webhook answer 503, so Stripe retries. A subscription Stripe
+  no longer returns (404), or returns without our metadata, as another id or of the other mode, quarantines the
+  event as `invalid_event`. aFina keeps the newest state per subscription, whatever order the events arrive in.
 - **A paid invoice** opens one aFina payment, keyed by its PaymentIntent, and publishes
   `SubscriptionInvoicePaid` with the billing reason (`create`, `cycle`, `update`), the service period and the
-  price. If the event does not include the invoice's payments, they are listed once
-  (`GET /v1/invoice_payments`). The invoice must be paid by exactly one PaymentIntent whose amount and currency
+  price. If the event does not include the invoice's payments, or cuts the list short (`has_more`), they are
+  listed in full (`GET /v1/invoice_payments`, up to 10 pages of 100). A list longer than that, or a malformed
+  page, quarantines the event; a timeout or a Stripe 5xx answers 503. The invoice must be paid by exactly one PaymentIntent whose amount and currency
   match the invoice; otherwise the event is quarantined for an operator. `PaymentCaptured` waits until the
   subscriptions package allocates the invoice to the order of its period. A zero invoice (a trial or a full
   discount) moves no money and records nothing.

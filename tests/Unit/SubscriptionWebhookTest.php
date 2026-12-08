@@ -3,6 +3,7 @@
 use Carbon\Carbon;
 use Elcreator\aFina\Events\Subscriptions\SubscriptionContract;
 use Elcreator\aFina\Finance\Data\FactKind;
+use Elcreator\aFina\Finance\Data\OutcomeStatus;
 use Elcreator\aFina\Finance\Data\VerifiedNotification;
 use Elcreator\aFina\Finance\Payments\QuarantineException;
 use Elcreator\aFina\Finance\Subscriptions\SubscriptionInvoices;
@@ -29,31 +30,31 @@ function stripeStoredState(): ?\Elcreator\aFina\Finance\Data\SubscriptionState
     return \Illuminate\Container\Container::getInstance()->make(SubscriptionStates::class)->find(stripeFinanceConnectionFor('test')->id(), STRIPE_SUB);
 }
 
-it('reports a subscription event as its state at the event time, trialing as active', function () {
+it('reports a subscription event as the state Stripe holds when it is read again, trialing as active', function () {
     [$start, $end] = stripePeriod();
-    $created = Carbon::now()->getTimestamp() - 90;
 
-    $response = stripeBillingDeliver('evt_sub_created', 'customer.subscription.created', stripeSub(['status' => 'trialing', 'trial_end' => $end]), 90);
+    $response = stripeSubDeliver('evt_sub_created', 'customer.subscription.created', stripeSub(['status' => 'trialing', 'trial_end' => $end]), 90);
     $changed = stripeBillingEvents(SubscriptionContract::CHANGED);
 
     expect($response->outcome)->toBe('accepted')
         ->and(stripeReceiptStatuses())->toBe(['done'])
+        ->and(stripeRequestLines($this->http))->toBe(['GET /v1/subscriptions/' . STRIPE_SUB])
+        ->and($this->http->requests[0]['params'])->toBe(['expand' => ['schedule']])
         ->and($changed)->toHaveCount(1)
         ->and($changed[0]->payload)->not->toHaveKey('previous_status')
         ->and($changed[0]->payload)->toMatchArray([
             'subscription_id' => STRIPE_SUB, 'provider' => 'stripe', 'environment' => 'test', 'status' => 'active',
             'plan_ref' => STRIPE_PRODUCT_GOLD, 'price_ref' => STRIPE_PRICE_GOLD, 'current_period_start' => stripeIso($start),
             'current_period_end' => stripeIso($end), 'cancel_at_period_end' => false, 'local_ref' => STRIPE_LOCAL, 'revision' => 1,
-            'observed_at' => stripeIso($created),
+            // Stripe's clock at the read (the response Date), not the event time.
+            'observed_at' => stripeIso(Carbon::now()->getTimestamp()),
         ])
-        ->and(stripeStoredState()->customerRef)->toBe('cus_FakeMember42')
-        ->and($this->http->requests)->toBe([]);
+        ->and(stripeStoredState()->customerRef)->toBe('cus_FakeMember42');
 });
 
-it('keeps the newest state whatever order and however often the events arrive', function () {
-    stripeBillingDeliver('evt_sub_late', 'customer.subscription.updated', stripeSub(['status' => 'past_due']), 30);
-    stripeBillingDeliver('evt_sub_early', 'customer.subscription.updated', stripeSub(), 300);
-    stripeBillingDeliver('evt_sub_late', 'customer.subscription.updated', stripeSub(['status' => 'past_due']), 30);
+it('reports what Stripe holds now for an event that arrives late', function () {
+    stripeSubDeliver('evt_sub_late', 'customer.subscription.updated', stripeSub(['status' => 'past_due']), 30);
+    stripeSubDeliver('evt_sub_early', 'customer.subscription.updated', stripeSub(), 300, stripeSub(['status' => 'past_due']));
 
     $changed = stripeBillingEvents(SubscriptionContract::CHANGED);
 
@@ -62,8 +63,24 @@ it('keeps the newest state whatever order and however often the events arrive', 
         ->and(DB::table('afina_finance_webhook_receipts')->count())->toBe(2);
 });
 
+it('keeps a change answered in the same second when the event from before it arrives late', function () {
+    $this->http->reply(stripeSub([], ['price' => STRIPE_PRICE_SILVER]))
+        ->reply(stripePrice(STRIPE_PRICE_GOLD))
+        ->reply(stripeSub([], ['price' => STRIPE_PRICE_GOLD]))
+        ->reply(stripeSub([], ['price' => STRIPE_PRICE_GOLD]));
+    $result = stripeRecurring()->changePriceNow(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_GOLD, 'upgrade:tie');
+
+    // The silver snapshot was taken in the same second; Stripe already holds gold when the event is verified.
+    stripeSubDeliver('evt_sub_stale', 'customer.subscription.updated', stripeSub([], ['price' => STRIPE_PRICE_SILVER]), 0, stripeSub([], ['price' => STRIPE_PRICE_GOLD]));
+
+    expect($result->status)->toBe(OutcomeStatus::CONFIRMED)
+        ->and($result->state->observedAt)->toBe(stripeIso(Carbon::now()->getTimestamp()))
+        ->and(stripeStoredState()->priceRef)->toBe(STRIPE_PRICE_GOLD)
+        ->and(array_map(static fn ($e) => $e->payload['price_ref'], stripeBillingEvents(SubscriptionContract::CHANGED)))->toBe([STRIPE_PRICE_GOLD]);
+});
+
 it('maps every Stripe status onto the kernel four', function (string $stripe, string $kernel) {
-    stripeBillingDeliver('evt_sub_' . $stripe, 'customer.subscription.updated', stripeSub(['status' => $stripe]));
+    stripeSubDeliver('evt_sub_' . $stripe, 'customer.subscription.updated', stripeSub(['status' => $stripe]));
 
     expect(stripeStoredState()->status)->toBe($kernel);
 })->with([
@@ -73,41 +90,45 @@ it('maps every Stripe status onto the kernel four', function (string $stripe, st
 
 it('ends a deleted subscription at its end time, not at the request time', function () {
     $ended = Carbon::now()->getTimestamp() - 100;
-    stripeBillingDeliver('evt_sub_del', 'customer.subscription.deleted', stripeSub(['status' => 'canceled', 'cancel_at_period_end' => true,
+    stripeSubDeliver('evt_sub_del', 'customer.subscription.deleted', stripeSub(['status' => 'canceled', 'cancel_at_period_end' => true,
         'canceled_at' => $ended - 86400, 'ended_at' => $ended]));
 
     expect(stripeStoredState()->toArray())->toMatchArray(['status' => 'canceled', 'canceled_at' => stripeIso($ended), 'cancel_at_period_end' => false]);
 });
 
-it('reads the schedule of a subscription event so a pending downgrade is reported, and none once it applied', function () {
+it('reads the schedule with the subscription so a pending downgrade is reported, and none once it applied', function () {
     [$start, $end] = stripePeriod();
-    $this->http->reply(stripeSchedule());
 
-    stripeBillingDeliver('evt_sub_sched', 'customer.subscription.updated', stripeSub(['schedule' => 'sub_sched_FakeDown']), 120);
+    stripeSubDeliver('evt_sub_sched', 'customer.subscription.updated', stripeSub(['schedule' => 'sub_sched_FakeDown']), 120,
+        stripeSub(['schedule' => stripeSchedule()]));
     $pending = stripeStoredState()->pendingChange?->toArray();
 
     // At the period end Stripe moves the subscription onto the silver phase; the schedule still lists both phases.
     Carbon::setTestNow(Carbon::createFromTimestamp($end + 600));
-    $this->http->reply(stripeSchedule());
-    stripeBillingDeliver('evt_sub_flip', 'customer.subscription.updated', stripeSub(['schedule' => 'sub_sched_FakeDown'],
-        ['price' => STRIPE_PRICE_SILVER, 'current_period_start' => $end, 'current_period_end' => $end + 31 * 86400]), 300);
+    $flipped = ['price' => STRIPE_PRICE_SILVER, 'current_period_start' => $end, 'current_period_end' => $end + 31 * 86400];
+    stripeSubDeliver('evt_sub_flip', 'customer.subscription.updated', stripeSub(['schedule' => 'sub_sched_FakeDown'], $flipped), 300,
+        stripeSub(['schedule' => stripeSchedule()], $flipped));
 
-    expect(stripeRequestLines($this->http))->toBe(['GET /v1/subscription_schedules/sub_sched_FakeDown', 'GET /v1/subscription_schedules/sub_sched_FakeDown'])
+    expect(stripeRequestLines($this->http))->toBe(['GET /v1/subscriptions/' . STRIPE_SUB, 'GET /v1/subscriptions/' . STRIPE_SUB])
         ->and($pending)->toBe(['price_ref' => STRIPE_PRICE_SILVER, 'effective_at' => stripeIso($end)])
         ->and(stripeStoredState()->priceRef)->toBe(STRIPE_PRICE_SILVER)
         ->and(stripeStoredState()->pendingChange)->toBeNull()
         ->and(stripeBillingEvents(SubscriptionContract::CHANGED))->toHaveCount(2);
 });
 
-it('asks Stripe to retry a subscription event while its schedule cannot be read', function () {
-    $this->http->reply(stripeError('api_error', 'boom'), 500);
+it('asks Stripe to retry a subscription event while the subscription cannot be read or has no clock', function (Closure $arrange) {
+    $arrange($this->http);
 
     $response = stripeBillingDeliver('evt_sub_noread', 'customer.subscription.updated', stripeSub(['schedule' => 'sub_sched_FakeDown']));
 
     expect($response->status)->toBe(503)
         ->and(DB::table('afina_finance_webhook_receipts')->count())->toBe(0)
         ->and(stripeStoredState())->toBeNull();
-});
+})->with([
+    'a Stripe 5xx' => [fn (FakeStripeHttp $http) => $http->reply(stripeError('api_error', 'boom'), 500)],
+    'a timeout' => [fn (FakeStripeHttp $http) => $http->timeout()],
+    'no Date header' => [fn (FakeStripeHttp $http) => $http->reply(stripeSub(['schedule' => stripeSchedule()]), headers: ['Date' => null])],
+]);
 
 it('ignores subscriptions and invoices of other integrations without reading anything', function () {
     stripeBillingDeliver('evt_other_sub', 'customer.subscription.updated', stripeSub(['metadata' => [], 'schedule' => 'sub_sched_Other']));
@@ -122,7 +143,7 @@ it('ignores subscriptions and invoices of other integrations without reading any
 });
 
 it('quarantines a subscription of ours it cannot map, rather than guessing', function (array $sub) {
-    stripeBillingDeliver('evt_sub_bad', 'customer.subscription.updated', $sub);
+    stripeSubDeliver('evt_sub_bad', 'customer.subscription.updated', $sub);
 
     expect(stripeQuarantineReasons())->toBe(['invalid_event'])->and(stripeStoredState())->toBeNull();
 })->with([
@@ -137,11 +158,25 @@ it('quarantines a subscription of ours it cannot map, rather than guessing', fun
     'no cancel flag' => [stripeSub(['cancel_at_period_end' => null])],
 ]);
 
+it('quarantines an event whose subscription Stripe no longer returns as ours', function (array $reply, int $status) {
+    $this->http->reply($reply, $status);
+
+    stripeBillingDeliver('evt_sub_gone', 'customer.subscription.updated', stripeSub());
+
+    expect(stripeQuarantineReasons())->toBe(['invalid_event'])->and(stripeStoredState())->toBeNull();
+})->with([
+    'not found' => [stripeError('invalid_request_error', 'No such subscription', 'resource_missing'), 404],
+    'without our metadata' => [stripeSub(['metadata' => []]), 200],
+    'another subscription' => [stripeSub(['id' => 'sub_1FakeOther']), 200],
+    'of the other mode' => [stripeSub(['livemode' => true]), 200],
+    'a schedule not expanded' => [stripeSub(['schedule' => 'sub_sched_FakeDown']), 200],
+]);
+
 it('reads the period from the subscription itself on an endpoint of an earlier API version', function () {
     [$start, $end] = stripePeriod();
     $sub = stripeSub(['current_period_start' => $start, 'current_period_end' => $end], ['current_period_start' => null, 'current_period_end' => null]);
 
-    stripeBillingDeliver('evt_sub_legacy', 'customer.subscription.updated', $sub);
+    stripeSubDeliver('evt_sub_legacy', 'customer.subscription.updated', $sub);
 
     expect(stripeStoredState()->currentPeriodEnd)->toBe(stripeIso($end));
 });
@@ -180,9 +215,41 @@ it('lists the paid payments of an invoice whose event does not include them', fu
     stripeBillingDeliver('evt_inv_nopay', 'invoice.paid', stripeInvoice(payments: false));
 
     expect(stripeRequestLines($this->http))->toBe(['GET /v1/invoice_payments'])
-        ->and($this->http->requests[0]['params'])->toBe(['invoice' => 'in_1FakeRenewal', 'status' => 'paid', 'limit' => 10])
+        ->and($this->http->requests[0]['params'])->toBe(['invoice' => 'in_1FakeRenewal', 'status' => 'paid', 'limit' => 100])
         ->and(stripeInvoicePaymentRow('in_1FakeRenewal')->remote_payment_id)->toBe('pi_3FakeListed');
 });
+
+it('lists every page of the payments when the event cuts the list short', function () {
+    $invoice = stripeInvoice(payments: [stripeInvoicePayment('in_1FakeRenewal', 'pi_3FakeOld', 1490, 'canceled')]);
+    $invoice['payments']['has_more'] = true;
+    $failed = stripeInvoicePayment('in_1FakeRenewal', 'pi_3FakeOld', 1490, 'canceled');
+    $this->http->reply(['object' => 'list', 'url' => '/v1/invoice_payments', 'has_more' => true, 'data' => [['id' => 'inpay_FakeA'] + $failed]])
+        ->reply(['object' => 'list', 'url' => '/v1/invoice_payments', 'has_more' => false,
+            'data' => [stripeInvoicePayment('in_1FakeRenewal', 'pi_3FakePaged', 1490)]]);
+
+    stripeBillingDeliver('evt_inv_more', 'invoice.paid', $invoice);
+
+    expect(stripeRequestLines($this->http))->toBe(['GET /v1/invoice_payments', 'GET /v1/invoice_payments'])
+        ->and($this->http->requests[1]['params'])->toBe(['invoice' => 'in_1FakeRenewal', 'status' => 'paid', 'limit' => 100, 'starting_after' => 'inpay_FakeA'])
+        ->and(stripeInvoicePaymentRow('in_1FakeRenewal')->remote_payment_id)->toBe('pi_3FakePaged');
+});
+
+it('quarantines a paid invoice whose payments cannot be listed in full', function (Closure $arrange) {
+    $invoice = stripeInvoice();
+    $invoice['payments']['has_more'] = true;
+    $arrange($this->http);
+
+    stripeBillingDeliver('evt_inv_endless', 'invoice.paid', $invoice);
+
+    expect(stripeQuarantineReasons())->toBe(['invalid_event'])->and(DB::table('afina_payments')->count())->toBe(0);
+})->with([
+    'more pages than the bound' => [function (FakeStripeHttp $http) {
+        for ($i = 0; $i < 10; $i++) {
+            $http->reply(['object' => 'list', 'has_more' => true, 'data' => [['id' => 'inpay_FakePage' . $i] + stripeInvoicePayment('in_1FakeRenewal', 'pi_3FakeRenewal', 1490)]]);
+        }
+    }],
+    'a malformed page' => [fn (FakeStripeHttp $http) => $http->reply(['object' => 'list', 'has_more' => true, 'data' => []])],
+]);
 
 it('asks Stripe to retry a paid invoice while its payments cannot be read', function () {
     $this->http->timeout();

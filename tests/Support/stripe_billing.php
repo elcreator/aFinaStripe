@@ -153,6 +153,17 @@ function stripeBillingDeliver(string $eventId, string $type, array $object, int 
     return stripeDeliver(stripeEvent($eventId, $type, $object, ['created' => Carbon::now()->getTimestamp() - $ago]));
 }
 
+/**
+ * Delivers a subscription event after queueing the re-read verify() makes of a subscription of ours: $fresh, by
+ * default the event's own object, answered at the test clock.
+ */
+function stripeSubDeliver(string $eventId, string $type, array $object, int $ago = 60, ?array $fresh = null): \Elcreator\aFina\Finance\Webhooks\WebhookResponse
+{
+    stripeFinanceHttp()->reply($fresh ?? $object);
+
+    return stripeBillingDeliver($eventId, $type, $object, $ago);
+}
+
 function stripeRecurring(): RecurringPayments
 {
     return Container::getInstance()->make(RecurringPayments::class);

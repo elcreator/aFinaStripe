@@ -625,7 +625,7 @@ final class StripeBilling
     }
 
     /** Stripe's clock from the response, in whole seconds as it sends it. */
-    private static function observedAt(StripeObject $object): ?string
+    public static function observedAt(StripeObject $object): ?string
     {
         $headers = $object->getLastResponse()?->headers ?? [];
 

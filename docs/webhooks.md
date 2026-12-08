@@ -39,7 +39,7 @@ A Checkout Session in `subscription` mode records nothing itself: its subscripti
 
 | Stripe event | Result |
 |---|---|
-| `customer.subscription.created`, `.updated`, `.deleted`, `.trial_will_end`, `.paused`, `.resumed`, `.pending_update_applied`, `.pending_update_expired` | the subscription's state at the event time: one `SubscriptionChanged` when it changed |
+| `customer.subscription.created`, `.updated`, `.deleted`, `.trial_will_end`, `.paused`, `.resumed`, `.pending_update_applied`, `.pending_update_expired` | the subscription's state as Stripe holds it when the event is verified (read again, timed by Stripe's clock): one `SubscriptionChanged` when it changed |
 | `invoice.paid` | capture keyed by the invoice's PaymentIntent: one payment per invoice, one `SubscriptionInvoicePaid`; `PaymentCaptured` once the invoice is allocated to its order |
 | `invoice.payment_failed` | failed attempt `failure:<invoice id>:<attempt>`: one `SubscriptionInvoiceFailed` per attempt |
 | `invoice.payment_action_required` | the same, with reason `authentication_required` |

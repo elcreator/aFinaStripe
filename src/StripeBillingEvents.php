@@ -165,8 +165,10 @@ final class StripeBillingEvents
             'local_ref' => self::str(($details ?? $o['subscription_details'] ?? [])['metadata'][self::META_LOCAL] ?? null),
             'lines' => is_array($lines) ? array_values(array_map(static fn ($l) => self::minimalLine($l), array_filter($lines, 'is_array'))) : [],
             'lines_complete' => is_array($lines) && ($o['lines']['has_more'] ?? false) === false,
-            // Null when the payload does not list them (Stripe includes them only on request); verify() reads them then.
+            // Null when the payload does not list them (Stripe includes them only on request); verify() reads them then,
+            // as it does when the list is cut short.
             'payments' => is_array($payments) ? self::minimalPayments($payments) : null,
+            'payments_complete' => is_array($payments) && ($o['payments']['has_more'] ?? null) === false,
             'legacy_intent' => self::id($o['payment_intent'] ?? null),
         ];
     }
@@ -202,6 +204,15 @@ final class StripeBillingEvents
 
             if (!self::ours($sub)) {
                 return ProviderFacts::none();
+            }
+
+            if (($data['fresh'] ?? null) === 'unreadable') {
+                throw new FinanceException('Stripe no longer returns this subscription as one of ours.');
+            }
+
+            // verify() re-read the subscription: its state is timed by Stripe's clock at that read, not by the event.
+            if (is_string($data['observed_at'] ?? null)) {
+                return new ProviderFacts(self::state($sub, $data['schedule'] ?? null, $data['observed_at']));
             }
 
             self::positive($created, 'event time');
@@ -346,6 +357,10 @@ final class StripeBillingEvents
     {
         $legacy = $invoice['legacy_intent'] ?? null;
         $payments = $invoice['payments'] ?? null;
+
+        if (($invoice['payments_unreadable'] ?? false) === true) {
+            throw new FinanceException('The payments of the invoice could not be listed in full.');
+        }
 
         if ($payments === null) {
             return is_string($legacy) && str_starts_with($legacy, 'pi_') ? $legacy : throw new FinanceException('The invoice names no PaymentIntent.');
