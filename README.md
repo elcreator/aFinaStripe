@@ -25,7 +25,7 @@ reach your server. Money is recorded only from verified Stripe webhooks.
 
 - PHP 8.3+ with `ext-json`
 - Evolution CMS 3.5.9+
-- aFina (`elcreator/afina`) 0.1.9 or later with its Finance layer, and the CMS scheduler running
+- aFina (`elcreator/afina`) 0.1.10 or later with its Finance layer, and the CMS scheduler running
   every minute (see "Scheduled tasks" in aFina's README)
 - A Stripe account
 - Optional: sCommerce, to offer the methods at checkout

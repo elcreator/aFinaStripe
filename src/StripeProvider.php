@@ -454,8 +454,9 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             $mark = $refund['metadata'][self::META_REFUND] ?? null;
 
             if ($mark === $request->refundId) {
-                // Adopted while the kernel recorded it under another refund: answering with it would hold the money twice.
-                return in_array($refund['id'] ?? null, $request->recordedRefundRefs, true) ? RefundResult::unknown() : self::refundResult($refund);
+                // Adopted while the kernel recorded it under another refund: this refund returned no money of its own.
+                return is_string($refund['id'] ?? null) && in_array($refund['id'], $request->recordedRefundRefs, true)
+                    ? RefundResult::recordedElsewhere($refund['id']) : self::refundResult($refund);
             }
 
             if (!in_array($status, self::REFUND_STATUSES, true) || !is_int($refund['amount'] ?? null) || !is_string($refund['id'] ?? null)) {
@@ -620,8 +621,9 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                     $last = $refund['id'] ?? null;
 
                     if (($refund['metadata'][self::META_REFUND] ?? null) === $request->refundId) {
-                        // Recorded under another refund (adopted in a race): never this refund's answer.
-                        return in_array($last, $request->recordedRefundRefs, true) ? RefundResult::unknown() : self::refundResult($refund);
+                        // Recorded under another refund (adopted in a race): this refund returned no money of its own.
+                        return is_string($last) && in_array($last, $request->recordedRefundRefs, true)
+                            ? RefundResult::recordedElsewhere($last) : self::refundResult($refund);
                     }
                 }
 
@@ -1187,7 +1189,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             $refundRef = $r['refund_ref'] ?? null;
 
             // Made outside aFina. In manual mode the site refund that adopts it is the only way it is recorded, so a
-            // succeeded one is held, on a replay too; a pending one gives no fact anyway, and a failure records no money.
+            // succeeded one is held, on a replay too; a pending one gives no fact, and a failure records no money.
             // The mode is this process's setting when the receipt is processed, not when it arrived.
             if ($refundRef === null && $status === 'succeeded' && $this->dashboardRefunds === self::DASHBOARD_MANUAL) {
                 throw new QuarantineException('dashboard_refund_held');
@@ -1201,11 +1203,16 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 'invoice' => $invoice,
             ], static fn ($v) => $v !== null && $v !== '');
 
+            $money = static fn () => (is_int($r['amount'] ?? null) && is_string($r['currency'] ?? null) ? StripeAmount::fromStripe($r['amount'], $r['currency']) : null)
+                ?? throw new FinanceException('The Stripe refund amount is not representable.');
+
             if ($status === 'succeeded') {
-                $money = is_int($r['amount'] ?? null) && is_string($r['currency'] ?? null) ? StripeAmount::fromStripe($r['amount'], $r['currency']) : null;
                 $facts[] = new ProviderFact(FactKind::REFUND, $r['refund'], $intent, is_string($ref) ? $ref : null,
-                    $money ?? throw new FinanceException('The Stripe refund amount is not representable.'),
-                    $at, '', $evidence, (string) ($r['refund_reason'] ?? ''), $refundRef, $intent);
+                    $money(), $at, '', $evidence, (string) ($r['refund_reason'] ?? ''), $refundRef, $intent);
+            } elseif (($status === 'pending' || $status === 'requires_action') && $refundRef === null && $this->dashboardRefunds === self::DASHBOARD_WEBHOOK) {
+                // A Dashboard refund still on its way (SEPA takes days): aFina reserves its amount until its outcome arrives.
+                $facts[] = new ProviderFact(FactKind::REFUND_PENDING, $r['refund'], $intent, is_string($ref) ? $ref : null,
+                    $money(), $at, '', $evidence, '', null, $intent);
             } elseif ($status === 'failed' || $status === 'canceled') {
                 $facts[] = new ProviderFact(FactKind::REFUND_FAILED, $r['refund'], $intent, is_string($ref) ? $ref : null, null, $at, '', $evidence,
                     self::refundFailure($status, $r['reason'] ?? null), $refundRef, $intent);

@@ -81,6 +81,11 @@ the provider with each refund:
   read, or when another site refund of the same amount is still open without a Stripe id. An
   `unknown` refund that was never sent ends as `not_received` once its window is over, and the
   manager can ask again.
+- aFina links each Stripe refund to one refund only. If a webhook still records the Stripe refund
+  between that check and Stripe's answer to the adoption, the site refund records nothing: it is
+  left `unknown` with `refund_recorded_elsewhere`, and `afina:finance:recover` releases it with that
+  code once it finds the Stripe refund recorded under the Dashboard refund. The money is recorded
+  once.
 - Otherwise the amount must fit what Stripe still holds: the amount received minus succeeded,
   pending and `requires_action` refunds. An unknown refund status or another currency refuses.
 - In `webhook` mode an unrecorded refund means its webhook has not been processed yet. A site
@@ -88,6 +93,10 @@ the provider with each refund:
   once as `dashboard_refund_unrecorded`, keeping nothing reserved. The webhook records the
   Dashboard refund. If a refund on top of it is wanted, ask again after the Dashboard refund shows
   on the order.
+- In `webhook` mode a Dashboard refund that is still pending (SEPA Direct Debit refunds take days)
+  is reserved from its webhook: aFina holds its amount, without `PaymentRefunded`, until Stripe
+  reports it succeeded (one `PaymentRefunded`) or failed (released). Meanwhile a site refund of
+  the rest of the payment goes out.
 
 Held refunds are quarantined webhook receipts (`dashboard_refund_held`). aFina lists them on its
 Payments tab and with `php artisan afina:finance-receipts --list`. In `manual` mode a refund
@@ -100,22 +109,22 @@ and replayed after a switch to `webhook` is recorded.
 
 **Current limits:**
 
-- In `webhook` mode a Dashboard refund is recorded only when it succeeds. While one is still
-  pending (SEPA Direct Debit refunds take days), site refunds of that payment are refused as
-  `dashboard_refund_unrecorded`.
-- The same happens in `webhook` mode while a Dashboard refund's webhook is quarantined, for
+- In `webhook` mode site refunds of a payment are refused as `dashboard_refund_unrecorded` while a
+  Dashboard refund's webhook is quarantined, for
   example a receipt held in `manual` mode before a switch to `webhook`. Replay it with
   `afina:finance-receipts --replay=<id>`. A dismissed receipt cannot be replayed, and an event that
   never reached the site (refund events not subscribed, or Stripe gave up retrying) has no receipt
   at all. In those cases, switch to `manual` and refund exactly that amount on the site: the site
   refund adopts the Dashboard refund.
-- Do not switch the mode while refunds are in flight. A webhook recorded in `webhook` mode while a
-  site refund adopts the same Stripe refund in `manual` mode (two processes reading the setting at
-  different times) makes aFina hold the amount twice against the payment. The check right before an
-  adoption narrows that window but cannot close it. The money moved only once, and an operator
-  corrects the record. Change the setting when no refund is being made and no refund receipt is
-  waiting to be processed.
-- Switching from `webhook` to `manual` keeps Dashboard refunds recorded before as they are.
+- Switching the mode while refunds are in flight never records a Stripe refund twice. A site
+  refund that adopts a Dashboard refund just as another process, still in `webhook` mode, records
+  it ends as `refund_recorded_elsewhere` (see above). Its Stripe refund then carries that site
+  refund's metadata, so Stripe's event for the metadata is quarantined as `refund_mismatch` and
+  changes nothing; dismiss it.
+- Switching from `webhook` to `manual` keeps Dashboard refunds recorded before as they are. A
+  Dashboard refund reserved as pending before the switch is held when it succeeds, and its
+  reservation stays until the receipt is replayed in `webhook` mode. After 30 days aFina shows it
+  to the operator as `provider_pending_expired`.
 
 For refunds to settle, subscribe the endpoint to `refund.created`, `refund.updated` and
 `refund.failed`. The restricted key needs write access to Refunds and read access to

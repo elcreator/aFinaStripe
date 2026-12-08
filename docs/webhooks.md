@@ -15,7 +15,7 @@ Subscribe the endpoint to these events:
 | `payment_intent.payment_failed`, SEPA Direct Debit | failure `failure:<PaymentIntent id>` with Stripe's code as reason (e.g. `insufficient_funds`) |
 | `payment_intent.payment_failed`, card | nothing: the Checkout Session stays open for another card; its expiry fails the payment |
 | `refund.created`, `refund.updated`, status `succeeded` | refund `<refund id>`: one `PaymentRefunded` |
-| `refund.created`, `refund.updated`, status `pending` or `requires_action` | nothing yet: the refund stays reserved |
+| `refund.created`, `refund.updated`, status `pending` or `requires_action` | a refund of aFina: nothing yet, it stays reserved. A Dashboard refund in `webhook` mode: pending refund `<refund id>`, which reserves its amount without `PaymentRefunded` |
 | `refund.failed`, or a refund with status `failed` or `canceled` | refund failure `<refund id>` with Stripe's `failure_reason`: the reservation is released |
 | `charge.refunded` | the same refunds, only when the payload lists them (Stripe sends the list only on request); otherwise nothing |
 

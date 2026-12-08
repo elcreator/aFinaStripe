@@ -1,7 +1,10 @@
 <?php
 
 use Carbon\Carbon;
+use Elcreator\aFina\Finance\Data\RefundResult;
+use Elcreator\aFina\Finance\Refunds\PaymentRefunder;
 use Elcreator\aFina\Finance\Refunds\RefundQueries;
+use Elcreator\aFina\Finance\Refunds\RefundRefusedException;
 use Elcreator\aFina\Finance\Refunds\RefundStatus;
 use Elcreator\aFina\Finance\Subscriptions\SubscriptionInvoices;
 use Elcreator\aFina\Finance\Webhooks\ReceiptQuarantine;
@@ -436,8 +439,9 @@ it('records no money in manual mode from a Dashboard refund that has not succeed
 
     expect(stripeQuarantineReasons())->toBe([])
         ->and(stripeReceiptStatuses())->toBe(['done', 'done', 'done'])
-        ->and(stripeRefundJournal())->toBe([]);
-})->with(['pending', 'failed', 'canceled']);
+        ->and(stripeRefundJournal())->toBe([])
+        ->and(DB::table('afina_refunds')->count())->toBe(0);
+})->with(['pending', 'requires_action', 'failed', 'canceled']);
 
 it('still reports in manual mode the failure of a Dashboard refund recorded before, for an operator', function () {
     stripeDashboardDeliver('evt_re_dash', ['amount' => 745]);
@@ -474,26 +478,103 @@ it('looks again in webhook mode after Stripe\'s charge_already_refunded and refu
         ->and(stripeAdoptions($this->http))->toBe([]);
 });
 
-it('never answers with a refund carrying its metadata that aFina recorded under another refund', function () {
+it('answers recorded elsewhere for a refund carrying its metadata that aFina recorded under another refund', function () {
     stripeDashboardDeliver('evt_re_dash', ['amount' => 745]);
     stripeDashboardMode(StripeProvider::DASHBOARD_MANUAL);
     // Adopted for this refund in a race with its webhook: the metadata names it, aFina holds it as the Dashboard refund.
-    $marked = fn () => stripeRefundList([stripeDashboardRefund(['amount' => 745, 'metadata' => [
-        'afina_refund' => DB::table('afina_refunds')->orderByDesc('id')->value('uuid'), 'afina_payment' => $this->second->uuid]])]);
-    $this->http->replyUsing($marked);
+    $this->http->replyUsing(fn () => stripeRefundList([stripeDashboardRefund(['amount' => 745, 'metadata' => [
+        'afina_refund' => DB::table('afina_refunds')->orderByDesc('id')->value('uuid'), 'afina_payment' => $this->second->uuid]])]));
 
     $outcome = stripeRefund($this->second->uuid, 745, 'refund/period/902/half');
-    Carbon::setTestNow(Carbon::now()->addMinutes(20));
-    $this->http->replyUsing($marked);
-    $retry = stripeRefund($this->second->uuid, 745, 'refund/period/902/half');
 
-    expect($outcome->status)->toBe(RefundStatus::UNKNOWN)
-        ->and($retry->status)->toBe(RefundStatus::UNKNOWN)
-        ->and($retry->providerRefundId)->toBeNull()
+    expect($outcome->status)->toBe(RefundStatus::FAILED)
+        ->and($outcome->errorCode)->toBe(RefundResult::RECORDED_ELSEWHERE)
+        ->and($outcome->providerRefundId)->toBeNull()
         ->and(stripeRefundPosts($this->http))->toBe([])
         ->and(stripeRefundedEvents())->toHaveCount(1)
         ->and((int) stripeInvoicePaymentRow('in_1FakePeriod2')->refunded_minor)->toBe(745);
 });
+
+it('ends an adoption that loses the kernel claim to a webhook as recorded elsewhere, recording the money once', function () {
+    stripeDashboardMode(StripeProvider::DASHBOARD_MANUAL);
+    $dashboard = stripeDashboardRefund(['amount' => 745]);
+    $this->http->reply(stripeRefundList([$dashboard]))
+        ->reply(stripePeriodIntent())
+        ->replyUsing(function () use ($dashboard) {
+            $metadata = end($this->http->requests)['params']['metadata'];
+            // After the re-check, before Stripe answers the adoption: a process still in webhook mode records it.
+            stripeDashboardMode(StripeProvider::DASHBOARD_WEBHOOK);
+            stripeDeliver(stripeEvent('evt_re_dash', 'refund.created', $dashboard));
+            stripeDashboardMode(StripeProvider::DASHBOARD_MANUAL);
+
+            return ['metadata' => $metadata] + $dashboard;
+        });
+    stripeDashboardLinkReads();
+
+    $outcome = stripeRefund($this->second->uuid, 745, 'refund/period/902/half');
+    $metadata = $this->http->requests[2]['params']['metadata'];
+
+    expect($outcome->status)->toBe(RefundStatus::UNKNOWN)
+        ->and($outcome->errorCode)->toBe(RefundResult::RECORDED_ELSEWHERE)
+        ->and($outcome->providerRefundId)->toBeNull()
+        ->and(stripeRefundedEvents())->toHaveCount(1)
+        ->and(stripeRefundJournal())->toHaveCount(1)
+        ->and((int) stripeInvoicePaymentRow('in_1FakePeriod2')->refunded_minor)->toBe(745);
+
+    // Recovery looks it up: the Stripe refund with this refund's metadata is the Dashboard refund's, so it is released.
+    $this->http->reply(stripeRefundList([['metadata' => $metadata] + $dashboard]));
+    $this->app->make(PaymentRefunder::class)->recover();
+    $released = stripeRefundRow($outcome->refundId);
+
+    expect($released->status)->toBe(RefundStatus::FAILED)
+        ->and($released->error_code)->toBe(RefundResult::RECORDED_ELSEWHERE)
+        ->and($this->http->pending())->toBe(0)
+        ->and(stripeRefundPosts($this->http))->toBe([]);
+
+    // Stripe's event for the metadata names this refund for a Stripe refund the Dashboard refund holds: never relinked.
+    stripeDeliver(stripeEvent('evt_re_dash_u', 'refund.updated', ['metadata' => $metadata] + $dashboard));
+
+    expect(stripeQuarantineReasons())->toBe(['refund_mismatch'])
+        ->and(stripeRefundRow($outcome->refundId)->status)->toBe(RefundStatus::FAILED)
+        ->and(stripeRefundedEvents())->toHaveCount(1)
+        ->and((int) stripeInvoicePaymentRow('in_1FakePeriod2')->refunded_minor)->toBe(745);
+});
+
+it('reserves a pending Dashboard refund in webhook mode, so a site refund of the rest goes out, and records it once on success', function () {
+    $pending = stripeDashboardRefund(['amount' => 745, 'status' => 'pending']);
+    stripeDashboardDeliver('evt_re_dash_p', $pending);
+    $row = DB::table('afina_refunds')->where('provider_refund_id', 're_3FakeDash2')->first();
+
+    expect($row->status)->toBe(RefundStatus::PENDING)
+        ->and((int) $row->amount_minor)->toBe(745)
+        ->and(stripeRefundedEvents())->toBe([])
+        ->and(stripeRefundJournal())->toBe([]);
+
+    // More than is left next to the reservation is refused by aFina before Stripe is asked.
+    expect(fn () => stripeRefund($this->second->uuid, 1490, 'refund/period/902/all'))->toThrow(RefundRefusedException::class);
+
+    $this->http->requests = [];
+    $this->http->reply(stripeRefundList([$pending]))->reply(stripePeriodIntent())
+        ->replyUsing(fn () => stripeRefundFor($this->http, ['id' => 're_3FakeSite']));
+    $site = stripeRefund($this->second->uuid, 745, 'refund/period/902/rest');
+
+    expect($site->status)->toBe(RefundStatus::CONFIRMED)
+        ->and(stripeRefundPosts($this->http))->toHaveCount(1);
+
+    stripeDashboardDeliver('evt_re_dash_s', ['amount' => 745], 'refund.updated');
+
+    expect(stripeRefundRow($row->uuid)->status)->toBe(RefundStatus::CONFIRMED)
+        ->and(stripeRefundedEvents())->toHaveCount(2)
+        ->and((int) stripeInvoicePaymentRow('in_1FakePeriod2')->refunded_minor)->toBe(1490);
+});
+
+it('releases a pending Dashboard refund in webhook mode when it fails', function (string $status) {
+    stripeDashboardDeliver('evt_re_dash_p', ['amount' => 745, 'status' => $status]);
+    stripeDashboardDeliver('evt_re_dash_f', ['amount' => 745, 'status' => 'failed'], 'refund.failed');
+
+    expect(DB::table('afina_refunds')->where('provider_refund_id', 're_3FakeDash2')->value('status'))->toBe(RefundStatus::FAILED)
+        ->and(stripeRefundedEvents())->toBe([]);
+})->with(['pending', 'requires_action']);
 
 it('sends what Stripe still covers, counting pending refunds and not failed ones, of aFina or not', function () {
     $this->http->reply(stripeRefundList([stripeDashboardRefund(['id' => 're_3FakeFailed', 'amount' => 1490, 'status' => 'failed']),
