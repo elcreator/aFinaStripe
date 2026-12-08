@@ -4,151 +4,89 @@ A Stripe payment provider for the aFina Finance layer on Evolution CMS. It opens
 Stripe Checkout Session, and the payer is redirected to Stripe. Card and bank details never
 reach your server. Money is recorded only from verified Stripe webhooks.
 
-## Payment methods
+## Features
 
-Each payment uses one method code. Stripe Checkout offers only that method
-(`allowed_payment_method_types`).
+- Hosted Stripe Checkout for cards and SEPA Direct Debit (euro only), one method per payment.
+- SEPA Direct Debit with delayed confirmation: the order is paid only when Stripe confirms the
+  debit, and paying again while it is processing creates no second debit.
+- Exactly one capture and one refund per Stripe object, however often, late or out of order the
+  webhooks arrive.
+- Full and partial refunds from aFina, including refunds made in the Stripe Dashboard.
+- Recovery after a timed-out create or refund without ever opening a second session or refund.
+- Only opaque references go to Stripe, never the customer's address or the manager's note;
+  Stripe's messages are never stored.
+- Testable against stripe-mock with `sk_test_` keys.
 
-| Code         | Method             | Currencies | Confirmation                   |
-|--------------|--------------------|------------|--------------------------------|
-| `card`       | Cards              | any        | immediate                      |
-| `sepa_debit` | SEPA Direct Debit  | EUR only   | delayed, several business days |
+## Requirements
 
-A payment without a method code opens a card Checkout. Unsupported codes are refused before
-any call to Stripe (`method_not_supported`), and so is SEPA Direct Debit in a currency other
-than euro (`currency_not_supported`). Stripe checks whether the IBAN belongs to a SEPA country
-on its own Checkout page. No customer country or address is sent from here.
+- PHP 8.3+ with `ext-json`
+- Evolution CMS 3.5.9+
+- aFina (`elcreator/afina`) with its Finance layer, and the CMS scheduler running every minute
+  (see "Scheduled tasks" in aFina's README)
+- A Stripe account
+- Optional: sCommerce, to offer the methods at checkout
 
-To offer a method in sCommerce, add it from the **live** connection. Test orders automatically
-use the test connection of the same provider:
+## Install
 
-```sh
-php artisan afina:scommerce-payment-method <connection> card --title="Card"
-php artisan afina:scommerce-payment-method <connection> sepa_debit --title="SEPA Direct Debit"
-```
-
-The row's icon defaults to the method code (`sepa_debit`) and its brand to `Stripe`. The CSS
-class is `afina-payment afina-payment--sepa_debit`. You can override all three in the sCommerce
-manager. The manifest declares SEPA Direct Debit for euro only, so with aFina's per-method
-currencies the checkout lists it as unavailable for another currency and refuses it with
-`AFINA_CURRENCY_NOT_SUPPORTED` before any payment is opened.
-
-## SEPA Direct Debit: delayed confirmation
-
-The payer gives a mandate on Stripe's page and returns to the shop at once, but the money
-arrives days later. While the debit is processing:
-
-- the payment stays `pending`, and the order is not marked paid;
-- pressing pay again for the same order and method returns the same payment and Checkout
-  Session, so no second debit is created;
-- the order is paid only when Stripe confirms the debit (`PaymentCaptured`);
-- a bounced debit fails the payment (`PaymentFailed`), and paying again opens a new one.
-
-## A create that timed out
-
-If the request that opens a Checkout Session times out, aFina keeps the payment `unknown` and
-asks the provider later what became of it. The provider lists Checkout Sessions created from
-the time aFina recorded the operation (minus 60 s for clock differences) to the end of the
-dispatch window of its latest attempt (the time aFina last sent it, plus the operation lease and
-60 s), and matches the payment and operation in their metadata. The session is found at any age, even after Stripe pruned the idempotency key, so a
-late recovery never opens a second session for a payment that was already paid or is still
-processing. The window ends at aFina's `operations.lease_seconds` setting, which the provider
-reads too.
-
-- Found: the payment continues with that session.
-- Not found: aFina may send the create again under the same idempotency key. This happens only
-  when the whole window was read and is over.
-- Otherwise the payment stays `unknown` and the lookup runs again later: while the create may
-  still reach Stripe, when more than 500 sessions fall in the window, on an error, and when the
-  operation time is unknown (an older aFina). In that last case the provider scans the last
-  24 hours and still adopts a session it finds there. With an aFina that records the record time
-  but not the send time, the window is counted from the record time, and after a second attempt
-  the scan runs up to now.
-
-## Webhook events
-
-Subscribe the endpoint to these events:
-
-| Stripe event | Result |
-|---|---|
-| `checkout.session.completed`, `payment_status=paid` | capture: one `PaymentCaptured` |
-| `checkout.session.completed`, `payment_status=unpaid` | pending (SEPA processing), no money |
-| `checkout.session.async_payment_succeeded` | capture: one `PaymentCaptured` |
-| `checkout.session.async_payment_failed` | failure `failure:<session id>`: the pending payment fails, one `PaymentFailed` |
-| `checkout.session.expired` | expiry `expired:<session id>`: the pending payment fails (reason `expired`), one `PaymentFailed` |
-| `payment_intent.succeeded` | the same capture, a fallback if a session event is lost |
-| `payment_intent.payment_failed`, SEPA Direct Debit | failure `failure:<PaymentIntent id>` with Stripe's code as reason (e.g. `insufficient_funds`) |
-| `payment_intent.payment_failed`, card | nothing: the Checkout Session stays open for another card; its expiry fails the payment |
-| `refund.created`, `refund.updated`, status `succeeded` | refund `<refund id>`: one `PaymentRefunded` |
-| `refund.created`, `refund.updated`, status `pending` or `requires_action` | nothing yet: the refund stays reserved |
-| `refund.failed`, or a refund with status `failed` or `canceled` | refund failure `<refund id>` with Stripe's `failure_reason`: the reservation is released |
-| `charge.refunded` | the same refunds, only when the payload lists them (Stripe sends the list only on request); otherwise nothing |
-
-All capture paths share one identity, the PaymentIntent id. Repeated, re-sent or out-of-order
-events therefore produce exactly one capture. Every refund path shares the refund id (`re_…`),
-so the refund answer, a lookup and each of its events produce exactly one refund. Disputes and
-other events record no money.
-
-Failures are facts for aFina Finance, which fails only a `pending` payment, once, and publishes
-one `PaymentFailed` (outcome `failure` or `expired`). A bounced SEPA debit reports both
-`async_payment_failed` and `payment_intent.payment_failed`; whichever comes first is recorded and
-the other changes nothing. A captured payment, or one whose create is still unknown, stays as it
-is. Only the failure code is kept from a failed PaymentIntent, never its message or the payer's
-details. Paying again after a failure opens a new Checkout Session under the next attempt key.
-An expired Checkout never counts toward aFina's failed attempts limit, so abandoned sessions
-never lock an order; only declines and refused creates do.
-
-## Refunds
-
-A manager refunds a captured payment from aFina (for example from the sCommerce order screen).
-Card and SEPA Direct Debit payments can be refunded in full or in part, in several refunds up to
-the captured amount.
-
-- aFina reserves the amount first, then the provider sends `POST /v1/refunds` for the payment's
-  PaymentIntent. The request carries an `Idempotency-Key` derived from aFina's refund key, the
-  amount, and only opaque references as metadata: `afina_refund` (aFina refund id) and
-  `afina_payment` (aFina payment id). The manager's note is never sent. Stripe's reason
-  `requested_by_customer` is sent only when the note is exactly that code.
-- Before anything is sent, the key mode (`sk_test_`/`sk_live_`) must match the payment's
-  environment and the connection, and the connection's account must be the payment's. Otherwise
-  the refund fails as `environment_mismatch` or `account_mismatch` and Stripe is not called.
-- Stripe's answer: `succeeded` confirms the refund. `pending` and `requires_action` keep it
-  pending: SEPA Direct Debit refunds finish days later, and so do card refunds waiting for
-  balance. The webhook confirms or fails them then. `failed` and `canceled` fail it with Stripe's
-  code, for example `declined`, and a 4xx error fails it with Stripe's error code, for example
-  `charge_already_refunded`. Messages are never stored.
-- A timeout, a connection error, a rate limit or a Stripe 5xx leaves the refund `unknown` and
-  reserved. It is never sent again under the same key. Instead, aFina's retry or
-  `afina:finance:recover` lists the PaymentIntent's refunds (`GET /v1/refunds?payment_intent=…`)
-  and matches `metadata[afina_refund]`. Stripe may prune idempotency keys after 24 hours, so the
-  lookup does not depend on the key. The refund is failed as `not_received`, and the reservation
-  released, only when every page was read without a match and the dispatch window is over. The
-  window is aFina's operation lease plus a 60 s clock margin (360 s with the default lease of
-  300 s), counted from when aFina last sent the refund, or from when it recorded the operation if
-  the send time is unknown. Before that the request may still be running at Stripe. An error, a
-  malformed page, more than 1000 refunds on one payment, or no operation time at all keeps it
-  unknown.
-- A refund that succeeded and later fails (`refund.failed`) is quarantined for reconciliation.
-  It is not reversed automatically.
-- A refund made in the Stripe Dashboard has no aFina metadata. When its event arrives, the
-  provider reads its PaymentIntent once to find the aFina payment, then records the refund
-  without an aFina operation. A refund of a PaymentIntent that aFina did not create records
-  nothing. If the PaymentIntent cannot be read, the webhook answers 503 and Stripe retries.
-
-For refunds to settle, subscribe the endpoint to `refund.created`, `refund.updated` and
-`refund.failed`. The restricted key needs write access to Refunds and read access to
-PaymentIntents.
-
-## Testing against stripe-mock
-
-Set `AFINA_STRIPE_API_BASE` to a stripe-mock URL to send API calls there. This applies to
-`sk_test_` keys only, so a live key is never sent anywhere but Stripe. stripe-mock accepts
-`allowed_payment_method_types[]=sepa_debit`. It does not send webhooks, so the test suite uses
-synthetic events shaped after Stripe's documentation.
+aFinaStripe is a Composer package that you install into an Evolution CMS core next to aFina. Its
+service provider registers itself through Laravel package discovery; Composer also installs
+`stripe/stripe-php`.
 
 ```sh
-AFINA_PATH_TEST=../aFina EVO_CORE_PATH_TEST=../evolution/core php <evo-core>/vendor/pestphp/pest/bin/pest --no-coverage
+cd core
+composer require elcreator/afinastripe
 ```
+
+## Quick start
+
+1. In the Stripe Dashboard, take your account ID (`acct_…`) and a secret or restricted API key
+   for each mode (`sk_test_…`, `sk_live_…`). For refunds, a restricted key needs write access to
+   Refunds and read access to PaymentIntents.
+2. In the EVO manager, open Modules > aFina > Connections > *Add connection*, pick Stripe and enter
+   the secret key, the account ID and the environment. Leave *Webhook signing secret* empty for
+   now. Create one connection per environment: `test` with the test key, `live` with the live key.
+3. For each connection, add a webhook endpoint in the same Stripe mode
+   `https://<your site>/afina/finance/webhooks/<public id of the connection>` and subscribe it to
+   the events in [Webhook events](docs/webhooks.md). Paste its signing secret (`whsec_…`) into the
+   connection's *Webhook signing secret* with *Edit*.
+4. To offer a method in sCommerce, add it from the **live** connection. Test orders automatically
+   use the test connection of the same provider:
+
+   ```sh
+   php artisan afina:scommerce-payment-method <connection> card --title="Card"
+   php artisan afina:scommerce-payment-method <connection> sepa_debit --title="SEPA Direct Debit"
+   ```
+
+5. Pay a test order with one of Stripe's test cards. Once the webhook arrives, aFina records one
+   capture and the order is paid.
+
+## Documentation
+
+- [Payment methods](docs/payment-methods.md): card and SEPA Direct Debit, currencies, sCommerce
+  rows, delayed confirmation.
+- [Webhook events](docs/webhooks.md): the events to subscribe to and what each records.
+- [Refunds](docs/refunds.md): full and partial refunds, pending refunds, recovery, Dashboard refunds.
+- [A create that timed out](docs/recovery.md): how a lost Checkout Session is found again.
+- [Testing against stripe-mock](docs/testing.md): running the suite without Stripe.
+- [Videos](docs/videos.md): checkout and payments on a real shop.
+
+## Videos
+
+[![Card payment](https://raw.githubusercontent.com/elcreator/videoassets/main/evo-shop-demo/03-card-payment.webp)](https://raw.githubusercontent.com/elcreator/videoassets/main/evo-shop-demo/03-card-payment.mp4)
+
+Stripe Checkout (the local mock) takes the payment, the signed webhook reaches aFina, the worker
+books it and the thank-you page turns paid. More clips of aFinaStripe on the evo-shop-demo stand:
+[docs/videos.md](docs/videos.md).
+
+## Contributing
+
+Bug reports and pull requests are welcome on GitHub. The tests run against synthetic Stripe events
+and optionally stripe-mock: see [Testing against stripe-mock](docs/testing.md).
+
+## Security
+
+Please do not open a public issue for a security problem. Report it privately through GitHub's
+private vulnerability reporting on this repository (Security tab, "Report a vulnerability").
 
 ## License
 
