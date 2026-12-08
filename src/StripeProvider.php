@@ -39,6 +39,7 @@ use Stripe\Exception\ApiConnectionException;
 use Stripe\Exception\ApiErrorException;
 use Stripe\Exception\IdempotencyException;
 use Stripe\Exception\InvalidRequestException;
+use Stripe\Exception\PermissionException;
 use Stripe\Exception\RateLimitException;
 use Stripe\Exception\SignatureVerificationException;
 use Stripe\Exception\UnknownApiErrorException;
@@ -493,12 +494,22 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         return null;
     }
 
-    /** Puts this refund's metadata on a refund made outside aFina, under its own step key, and answers with it. */
+    /**
+     * Puts this refund's metadata on a refund made outside aFina, under its own step key, and answers with it. The
+     * write may land even when its answer is lost: that is UNKNOWN (findRefund() then finds the metadata), and only
+     * Stripe's refusal refuses.
+     */
     private function adopt(StripeClient $client, RefundRequest $request, array $refund): RefundResult
     {
-        $adopted = $client->refunds->update((string) $refund['id'],
-            ['metadata' => [self::META_REFUND => $request->refundId, self::META_PAYMENT => $request->paymentId]],
-            ['idempotency_key' => self::stripeIdempotencyKey($request->idempotencyKey . '|adopt|' . $refund['id'])]);
+        try {
+            $adopted = $client->refunds->update((string) $refund['id'],
+                ['metadata' => [self::META_REFUND => $request->refundId, self::META_PAYMENT => $request->paymentId]],
+                ['idempotency_key' => self::stripeIdempotencyKey($request->idempotencyKey . '|adopt|' . $refund['id'])]);
+        } catch (\Throwable $e) {
+            [$status, $code] = $this->classify($e, (string) $request->credentials->get('secret_key'));
+
+            return $status === OutcomeStatus::REJECTED ? RefundResult::rejected($code) : RefundResult::unknown();
+        }
 
         return self::refundResult($adopted->toArray());
     }
@@ -923,6 +934,11 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             $list = $this->client($secret)->invoicePayments->all([
                 'payment' => ['type' => 'payment_intent', 'payment_intent' => $intent], 'expand' => ['data.invoice'], 'limit' => 10,
             ])->toArray();
+        } catch (PermissionException) {
+            // A restricted key without read access to invoices cannot tell; retrying would not change that.
+            $data['refunds'][0]['link'] = 'forbidden';
+
+            return $data;
         } catch (\Throwable) {
             throw new \RuntimeException('The invoice of a refunded PaymentIntent could not be read.');
         }
@@ -1096,6 +1112,10 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
             if (($r['link'] ?? null) === 'unreadable') {
                 throw new QuarantineException('invalid_event');
+            }
+
+            if (($r['link'] ?? null) === 'forbidden') {
+                throw new QuarantineException('invoice_read_forbidden');
             }
 
             if (!is_string($r['refund'] ?? null) || !is_string($intent) || $intent === '' || (!is_string($ref) && $invoice === null)) {

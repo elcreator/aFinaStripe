@@ -110,6 +110,25 @@ it('asks Stripe to retry a Dashboard refund while the invoice of its PaymentInte
         ->and(stripeRefundJournal())->toBe([]);
 });
 
+it('quarantines a Dashboard refund it cannot link for sure', function (Closure $arrange, string $code) {
+    $this->http->reply(['id' => 'pi_3FakePeriod2', 'object' => 'payment_intent', 'livemode' => false, 'metadata' => []]);
+    $arrange($this->http);
+
+    stripeDeliver(stripeEvent('evt_re_dash', 'refund.created', stripeDashboardRefund()));
+
+    expect(stripeQuarantineReasons())->toBe([$code])->and(stripeRefundJournal())->toBe([]);
+})->with([
+    'two invoices of ours' => [fn (FakeStripeHttp $h) => $h->reply(['object' => 'list', 'has_more' => false, 'data' => [
+        ['invoice' => stripeInvoice('in_1FakePeriod1', 'pi_3FakePeriod2')] + stripeInvoicePayment('in_1FakePeriod1', 'pi_3FakePeriod2', 1490),
+        ['invoice' => stripeInvoice('in_1FakePeriod2', 'pi_3FakePeriod2')] + stripeInvoicePayment('in_1FakePeriod2', 'pi_3FakePeriod2', 1490),
+    ]]), 'invalid_event'],
+    'a list cut short' => [fn (FakeStripeHttp $h) => $h->reply(['object' => 'list', 'has_more' => true, 'data' => [
+        ['invoice' => stripeInvoice('in_1FakePeriod2', 'pi_3FakePeriod2')] + stripeInvoicePayment('in_1FakePeriod2', 'pi_3FakePeriod2', 1490),
+    ]]), 'invalid_event'],
+    'a key without read access to invoices' => [fn (FakeStripeHttp $h) => $h->reply(stripeError('invalid_request_error',
+        'The provided key does not have the required permissions for this endpoint.'), 403), 'invoice_read_forbidden'],
+]);
+
 it('holds a Dashboard refund in manual mode, and the site refund of that period adopts it without a second refund', function () {
     stripeDashboardMode(StripeProvider::DASHBOARD_MANUAL);
     stripeDashboardLinkReads();
@@ -232,6 +251,22 @@ it('adopts a Dashboard refund that Stripe reports as already refunded on the POS
         ->and($outcome->providerRefundId)->toBe('re_3FakeDash2')
         ->and(stripeRequestLines($this->http))->toBe(['GET /v1/refunds', 'GET /v1/payment_intents/pi_3FakePeriod2', 'POST /v1/refunds',
             'GET /v1/refunds', 'GET /v1/payment_intents/pi_3FakePeriod2', 'POST /v1/refunds/re_3FakeDash2']);
+});
+
+it('answers unknown when the adoption write may have landed, and the retry finds it without a second refund', function () {
+    $this->http->reply(stripeRefundList([stripeDashboardRefund()]))->reply(stripePeriodIntent())->timeout();
+    $lost = stripeRefund($this->second->uuid, 1490, 'refund/period/902');
+    $metadata = end($this->http->requests)['params']['metadata'];
+
+    $this->http->reply(stripeRefundList([stripeDashboardRefund(['metadata' => $metadata])]));
+    $retry = stripeRefund($this->second->uuid, 1490, 'refund/period/902');
+
+    expect($lost->status)->toBe(RefundStatus::UNKNOWN)
+        ->and($retry->refundId)->toBe($lost->refundId)
+        ->and($retry->status)->toBe(RefundStatus::CONFIRMED)
+        ->and($retry->providerRefundId)->toBe('re_3FakeDash2')
+        ->and(stripeRefundPosts($this->http))->toBe([])
+        ->and(stripeRefundedEvents())->toHaveCount(1);
 });
 
 it('reads the Dashboard refund mode from the package settings, webhook by default and manual for anything unknown', function () {

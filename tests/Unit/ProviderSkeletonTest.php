@@ -46,6 +46,15 @@ it('builds the provider with the kernel operation lease, keeping a binding made 
         ->and($this->app->make(StripeProvider::class))->toBe($kept);
 });
 
+it('builds the provider with the Dashboard refund setting of the site', function () {
+    (new aFinaStripeServiceProvider($this->app))->register();
+    $default = $this->app->make(StripeProvider::class)->dashboardRefunds();
+    $this->app['config']->set('cms.settings.aFinaStripe.refunds.dashboard', 'manual');
+
+    expect($default)->toBe(StripeProvider::DASHBOARD_WEBHOOK)
+        ->and($this->app->make(StripeProvider::class)->dashboardRefunds())->toBe(StripeProvider::DASHBOARD_MANUAL);
+});
+
 it('registers when the registry was already resolved, and only once', function () {
     $registry = $this->app->make(ProviderRegistry::class);
     $provider = new aFinaStripeServiceProvider($this->app);

@@ -86,4 +86,6 @@ show yet.
 
 For refunds to settle, subscribe the endpoint to `refund.created`, `refund.updated` and
 `refund.failed`. The restricted key needs write access to Refunds and read access to
-PaymentIntents and, for subscriptions, Invoices (invoice payments).
+PaymentIntents and Invoices (invoice payments): a Dashboard refund of a PaymentIntent without aFina's
+payment id is looked up by its invoice, and without that access its event is quarantined as
+`invoice_read_forbidden`.
