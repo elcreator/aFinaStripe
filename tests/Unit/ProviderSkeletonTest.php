@@ -55,10 +55,12 @@ it('registers when the registry was already resolved, and only once', function (
     expect($registry->has('stripe'))->toBeTrue()->and($registry->all())->toHaveCount(1);
 });
 
-it('declares create, webhooks and refunds, no capture, cancel or authorize', function () {
+it('declares create, webhooks, refunds and recurring, no capture, cancel or authorize', function () {
     $manifest = StripeProvider::manifestDefinition();
 
-    expect($manifest->capabilities)->toBe([ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS, ProviderManifest::CAPABILITY_REFUND])
+    expect($manifest->capabilities)->toBe([ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS, ProviderManifest::CAPABILITY_REFUND,
+        ProviderManifest::CAPABILITY_RECURRING])
+        ->and($manifest->supportsRecurring())->toBeTrue()
         ->and($manifest->has('capture'))->toBeFalse()
         ->and($manifest->has('refund'))->toBeTrue()
         ->and($manifest->limits[ProviderManifest::LIMIT_PARTIAL_REFUND])->toBeTrue()
@@ -67,7 +69,10 @@ it('declares create, webhooks and refunds, no capture, cancel or authorize', fun
         ->and($manifest->webhookAuth)->toBe('signature')
         ->and($manifest->apiVersions)->toBe([StripeApi::API_VERSION]);
 
-    expect(array_intersect(['authorize', 'capture', 'cancel'], get_class_methods(StripeProvider::class)))->toBe([]);
+    // cancel() is RecurringProvider's subscription cancel, not a payment cancel.
+    expect(array_intersect(['authorize', 'capture'], get_class_methods(StripeProvider::class)))->toBe([])
+        ->and((string) (new ReflectionMethod(StripeProvider::class, 'cancel'))->getParameters()[0]->getType())
+        ->toBe(\Elcreator\aFina\Finance\Data\SubscriptionRequest::class);
 });
 
 it('declares the connection schema with encrypted secrets', function () {

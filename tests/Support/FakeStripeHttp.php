@@ -1,5 +1,6 @@
 <?php
 
+use Carbon\Carbon;
 use Stripe\Exception\ApiConnectionException;
 use Stripe\HttpClient\ClientInterface;
 
@@ -9,12 +10,13 @@ class FakeStripeHttp implements ClientInterface
     /** @var list<array{method: string, url: string, headers: list<string>, params: array}> */
     public array $requests = [];
 
-    /** @var list<array{int, array}|\Throwable|\Closure> */
+    /** @var list<array{int, array, array}|\Throwable|\Closure> */
     private array $queue = [];
 
-    public function reply(array $body, int $status = 200): self
+    /** @param array<string, string|null> $headers response headers; Date defaults to the test clock, null leaves it out */
+    public function reply(array $body, int $status = 200, array $headers = []): self
     {
-        $this->queue[] = [$status, $body];
+        $this->queue[] = [$status, $body, $headers];
 
         return $this;
     }
@@ -53,7 +55,9 @@ class FakeStripeHttp implements ClientInterface
             $next = $next();
         }
 
-        return [json_encode($next[1]), $next[0], []];
+        $headers = array_filter(($next[2] ?? []) + ['Date' => gmdate(DATE_RFC7231, Carbon::now()->getTimestamp())], static fn ($v) => $v !== null);
+
+        return [json_encode($next[1]), $next[0], $headers];
     }
 
     public function header(int $index, string $name): ?string

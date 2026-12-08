@@ -7,6 +7,7 @@ use Elcreator\aFina\Connections\ConnectionInterface;
 use Elcreator\aFina\Events\Money;
 use Elcreator\aFina\Finance\Contracts\PaymentProviderInterface;
 use Elcreator\aFina\Finance\Contracts\RecoversCreate;
+use Elcreator\aFina\Finance\Contracts\RecurringProvider;
 use Elcreator\aFina\Finance\Contracts\Refundable;
 use Elcreator\aFina\Finance\Contracts\WebhookPaymentProvider;
 use Elcreator\aFina\Finance\Data\FactKind;
@@ -19,10 +20,16 @@ use Elcreator\aFina\Finance\Data\ProviderHealth;
 use Elcreator\aFina\Finance\Data\ProviderManifest;
 use Elcreator\aFina\Finance\Data\RefundRequest;
 use Elcreator\aFina\Finance\Data\RefundResult;
+use Elcreator\aFina\Finance\Data\SubscriptionCheckout;
+use Elcreator\aFina\Finance\Data\SubscriptionCheckoutRequest;
+use Elcreator\aFina\Finance\Data\SubscriptionRequest;
+use Elcreator\aFina\Finance\Data\SubscriptionResult;
+use Elcreator\aFina\Finance\Data\SubscriptionState;
 use Elcreator\aFina\Finance\Data\VerifiedNotification;
 use Elcreator\aFina\Finance\Data\WebhookRequest;
 use Elcreator\aFina\Finance\Data\ScopedCredentials;
 use Elcreator\aFina\Finance\FinanceException;
+use Elcreator\aFina\Finance\Payments\QuarantineException;
 use Elcreator\aFina\Finance\Webhooks\WebhookVerificationException;
 use Elcreator\aFina\Operations\OperationContext;
 use Elcreator\aFina\Operations\Recovery;
@@ -43,10 +50,11 @@ use Stripe\WebhookSignature;
  * Stripe provider. create() opens a hosted Checkout Session for one method code, card or
  * sepa_debit (full redirect, card and bank data never touch this server); query() and
  * recovery() read it back. refund() returns captured money through the Refunds API and
- * findRefund() looks a refund up again. Webhook handling is verified and normalized here.
+ * findRefund() looks a refund up again. Subscriptions are Stripe Billing (StripeBilling for the
+ * calls, StripeBillingEvents for their webhooks). Webhook handling is verified and normalized here.
  * Captures come only from verified webhooks.
  */
-final class StripeProvider implements PaymentProviderInterface, WebhookPaymentProvider, RecoversCreate, Refundable
+final class StripeProvider implements PaymentProviderInterface, WebhookPaymentProvider, RecoversCreate, Refundable, RecurringProvider
 {
     public const ID = 'stripe';
 
@@ -118,6 +126,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     {
     }
 
+    private ?StripeBilling $billing = null;
+
     /** Stripe idempotency key for a kernel operation key: same input, same output, on every retry. */
     public static function stripeIdempotencyKey(string $operationKey): string
     {
@@ -142,12 +152,15 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             methodCurrencies: self::METHODS,
             // query is a provider method for recovery; no separate capture or cancel.
             // Refunds, partial ones included, for every method (card and sepa_debit).
-            capabilities: [ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS, ProviderManifest::CAPABILITY_REFUND],
+            // Subscriptions through Stripe Billing: Stripe charges, renews and retries, and applies scheduled price changes.
+            capabilities: [ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS, ProviderManifest::CAPABILITY_REFUND,
+                ProviderManifest::CAPABILITY_RECURRING],
             limits: ['idempotent_mutations' => true, ProviderManifest::LIMIT_PARTIAL_REFUND => true],
             sandbox: true,
             webhookAuth: 'signature',
             apiVersions: [StripeApi::API_VERSION],
-            documentation: ['https://docs.stripe.com/webhooks', 'https://docs.stripe.com/api/idempotent_requests', 'https://docs.stripe.com/payments/sepa-debit', 'https://docs.stripe.com/refunds'],
+            documentation: ['https://docs.stripe.com/webhooks', 'https://docs.stripe.com/api/idempotent_requests', 'https://docs.stripe.com/payments/sepa-debit', 'https://docs.stripe.com/refunds',
+                'https://docs.stripe.com/billing/subscriptions/webhooks', 'https://docs.stripe.com/billing/subscriptions/subscription-schedules'],
         );
     }
 
@@ -159,6 +172,41 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     public function health(ConnectionInterface $connection): ProviderHealth
     {
         return new ProviderHealth(false, $connection->environment(), $connection->accountKey(), [], 'Not implemented yet.');
+    }
+
+    public function checkout(SubscriptionCheckoutRequest $request): SubscriptionCheckout
+    {
+        return $this->billing()->checkout($request);
+    }
+
+    public function changePriceNow(SubscriptionRequest $request): SubscriptionResult
+    {
+        return $this->billing()->changePriceNow($request);
+    }
+
+    public function schedulePriceChange(SubscriptionRequest $request): SubscriptionResult
+    {
+        return $this->billing()->schedulePriceChange($request);
+    }
+
+    public function cancel(SubscriptionRequest $request): SubscriptionResult
+    {
+        return $this->billing()->cancel($request);
+    }
+
+    public function resume(SubscriptionRequest $request): SubscriptionResult
+    {
+        return $this->billing()->resume($request);
+    }
+
+    public function subscription(SubscriptionRequest $request): SubscriptionState
+    {
+        return $this->billing()->subscription($request);
+    }
+
+    private function billing(): StripeBilling
+    {
+        return $this->billing ??= new StripeBilling(fn (string $secret) => $this->client($secret), fn (\Throwable $e, string $secret) => $this->classify($e, $secret));
     }
 
     public function create(PaymentRequest $request): PaymentResult
@@ -502,6 +550,14 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             $data = $this->withIntentRef($data, $request, $event['livemode']);
         }
 
+        if (StripeBillingEvents::isSubscriptionEvent($event['type'])) {
+            $data = $this->withSchedule($data, $request, $event['livemode']);
+        }
+
+        if ($event['type'] === StripeBillingEvents::INVOICE_PAID) {
+            $data = $this->withInvoicePayments($data, $request, $event['livemode']);
+        }
+
         try {
             return new VerifiedNotification(
                 $event['id'],
@@ -514,6 +570,95 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         } catch (FinanceException) {
             throw new WebhookVerificationException('Malformed Stripe event.');
         }
+    }
+
+    /**
+     * A subscription event names its schedule only by id, so the schedule is read to report the price change it
+     * applies later; without it the state would drop a pending downgrade. Read now, it can be newer than the
+     * event: a released schedule then reports no change, which a later event of the release confirms anyway.
+     * A read failure throws, so the kernel answers 503 and Stripe delivers again.
+     */
+    private function withSchedule(array $data, WebhookRequest $request, bool $livemode): array
+    {
+        $sub = $data['subscription'] ?? null;
+        $id = is_array($sub) ? ($sub['schedule'] ?? null) : null;
+
+        if (!StripeBillingEvents::ours($sub) || !is_string($id)) {
+            return $data;
+        }
+
+        $secret = $this->readSecret($request, $livemode, 'read a subscription schedule');
+
+        if ($secret === null) {
+            return $data;
+        }
+
+        try {
+            $schedule = StripeBillingEvents::minimalSchedule($this->client($secret)->subscriptionSchedules->retrieve($id)->toArray());
+        } catch (\Throwable) {
+            throw new \RuntimeException('The subscription schedule could not be read.');
+        }
+
+        return $data + ['schedule' => $schedule];
+    }
+
+    /**
+     * Since API 2025-03-31 an invoice names its PaymentIntent only in `payments`, which events include only on
+     * request; for a paid invoice of ours without them its paid payments are listed once. A read failure throws.
+     */
+    private function withInvoicePayments(array $data, WebhookRequest $request, bool $livemode): array
+    {
+        $invoice = $data['invoice'] ?? null;
+
+        if (!StripeBillingEvents::ours($invoice) || $invoice['payments'] !== null || $invoice['legacy_intent'] !== null
+            || !is_int($invoice['amount_paid']) || $invoice['amount_paid'] <= 0) {
+            return $data;
+        }
+
+        $secret = $this->readSecret($request, $livemode, 'read the payments of an invoice');
+
+        if ($secret === null) {
+            return $data;
+        }
+
+        try {
+            $list = $this->client($secret)->invoicePayments->all(['invoice' => $invoice['id'], 'status' => 'paid', 'limit' => 10]);
+            $page = $list->toArray();
+        } catch (\Throwable) {
+            throw new \RuntimeException('The payments of an invoice could not be read.');
+        }
+
+        if (!is_array($page['data'] ?? null) || ($page['has_more'] ?? null) !== false) {
+            throw new \RuntimeException('The payments of an invoice could not be read in full.');
+        }
+
+        $data['invoice']['payments'] = StripeBillingEvents::minimalPayments($page['data']);
+
+        return $data;
+    }
+
+    /**
+     * The secret key for a read while verifying an event of $livemode; null when the event is of the other mode
+     * than the connection (the kernel quarantines it as a mismatch anyway). Throws when no key of the event's
+     * mode is available, so the kernel answers 503.
+     */
+    private function readSecret(WebhookRequest $request, bool $livemode, string $purpose): ?string
+    {
+        $secret = (string) $request->credentials->get('secret_key');
+
+        if (!preg_match('/^[sr]k_(test|live)_/', $secret, $m)) {
+            throw new \RuntimeException("The secret key is not available to {$purpose}.");
+        }
+
+        if (($m[1] === 'live') !== $livemode) {
+            if ($request->connection->environment() !== ($livemode ? 'live' : 'test')) {
+                return null;
+            }
+
+            throw new \RuntimeException("The secret key is of the other mode than the connection, so it cannot {$purpose}.");
+        }
+
+        return $secret;
     }
 
     /**
@@ -592,6 +737,20 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     public function normalize(VerifiedNotification $notification): ProviderFacts
     {
         $d = $notification->data;
+
+        if (StripeBillingEvents::isSubscriptionEvent($notification->eventType) || StripeBillingEvents::isInvoiceEvent($notification->eventType)) {
+            try {
+                return StripeBillingEvents::normalize($notification->eventType, $d);
+            } catch (FinanceException) {
+                // Authentic but not mappable: it waits for an operator rather than being retried unchanged.
+                throw new QuarantineException('invalid_event');
+            }
+        }
+
+        // A subscription Checkout reports nothing of a payment: its subscription and invoice events do.
+        if (($d['mode'] ?? 'payment') !== 'payment') {
+            return ProviderFacts::none();
+        }
 
         if ($notification->eventType === self::INTENT_SUCCEEDED) {
             return $this->intentCapture($d);
@@ -763,6 +922,14 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     /** @return array<string, scalar|null> */
     private static function minimalData(string $type, array $object, int $created): array
     {
+        if (StripeBillingEvents::isSubscriptionEvent($type)) {
+            return ['subscription' => StripeBillingEvents::minimalSubscription($object), 'created' => $created];
+        }
+
+        if (StripeBillingEvents::isInvoiceEvent($type)) {
+            return ['invoice' => StripeBillingEvents::minimalInvoice($object), 'created' => $created];
+        }
+
         if (($type === self::INTENT_SUCCEEDED || $type === self::INTENT_FAILED) && is_string($object['id'] ?? null)) {
             $ref = $object['metadata']['afina_payment_id'] ?? null;
             $failed = $type === self::INTENT_FAILED;
@@ -806,6 +973,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
         return array_filter([
             'session' => $object['id'],
+            'mode' => is_string($object['mode'] ?? null) ? $object['mode'] : null,
             'payment_intent' => is_string($object['payment_intent'] ?? null) ? $object['payment_intent'] : null,
             'payment_ref' => is_string($ref) ? $ref : null,
             'payment_status' => is_string($object['payment_status'] ?? null) ? $object['payment_status'] : null,

@@ -1,0 +1,87 @@
+# Subscriptions (Stripe Billing)
+
+Back to the [README](../README.md).
+
+aFinaStripe implements aFina's recurring contract (`RecurringProvider`, capability `recurring`, aFina 0.1.8 or
+later). Stripe charges, renews and retries on its own; aFina records what Stripe reports. Plans, access levels,
+grace periods and e-mails belong to a subscriptions package, which calls the provider only through aFina's
+`RecurringPayments`.
+
+## Prices
+
+The provider knows no plans. Every call names a Stripe Price id (`price_…`) that the caller maps from its own
+configuration, so any number of levels and prices works without a change here. A plan code, or anything else
+that is not a `price_…` id, is refused before Stripe is called (`invalid_price`). The VAT a price includes is
+part of the Stripe Price (for example `tax_behavior=inclusive`).
+
+## Calls
+
+| Call | Stripe | Result |
+|---|---|---|
+| `checkout()` | `POST /v1/checkout/sessions` with `mode=subscription`, the price and quantity, card payments | pending, with the Checkout page to redirect to |
+| `changePriceNow()` (upgrade, monthly to yearly) | `POST /v1/subscriptions/{id}` with `proration_behavior=always_invoice` and `payment_behavior=pending_if_incomplete` | confirmed with the new price; pending while the prorated invoice waits for payment |
+| `schedulePriceChange()` (downgrade) | a Subscription Schedule: the current price until the period end, then the new one, `end_behavior=release` | confirmed, the state carries the pending change and its date |
+| `cancel()` at the period end | `cancel_at_period_end=true` | confirmed, access stays until the period end |
+| `cancel()` now | `DELETE /v1/subscriptions/{id}` | confirmed, canceled |
+| `resume()` | `cancel_at_period_end=false` | confirmed |
+| `subscription()` | `GET /v1/subscriptions/{id}` with its schedule | the state |
+
+- **Checkout.** Only opaque references go to Stripe: metadata `afina_local_ref` (the subscriber reference the
+  caller passed) on the session and, through `subscription_data`, on the subscription and every invoice it
+  raises. No name or e-mail is sent; Stripe asks the customer on its own page. An existing customer is passed by
+  its `cus_…` id. Access starts with the paid invoice's webhook, never with the customer's return to the site.
+- **Upgrade.** The renewal date stays, and the difference is invoiced at once. With
+  `pending_if_incomplete` Stripe keeps the old price until that invoice is paid, so a declined card upgrades
+  nothing. An upgrade drops a downgrade scheduled before. To the current price it only drops that downgrade.
+- **Downgrade.** Stripe applies the new price at the period end itself, so the renewal is billed at the lower
+  price whatever the site does. A new scheduled change replaces the previous one. A subscription that cancels at
+  the period end is refused (`subscription_canceling`); resume it first. Canceling at the period end drops a
+  scheduled downgrade, and a resume does not restore it.
+- **Checks before writing.** The key mode must match the connection and the caller's environment; the
+  subscription must be one this site opened (metadata `afina_local_ref`), of the connection's mode, with exactly
+  one item. A new price must be active, recurring and in the subscription's currency (`price_not_recurring`,
+  `currency_mismatch`). Each refusal names its code and changes nothing.
+- **Retries.** A call that needs several requests reads the subscription first and skips what is done already.
+  Each write carries an `Idempotency-Key` made of aFina's key, the step and its parameters. A timeout, a
+  connection error or a Stripe 5xx after a write, or a refusal after an earlier write took effect, leaves the
+  call unknown. A failure before any write refuses it, so the caller can try again with a new key.
+- **State.** Every answer is read back from Stripe last and timed by Stripe's clock (the response `Date`), so it
+  ranks correctly against the webhooks of the same change. Without that header the call answers pending and
+  the webhook brings the state.
+
+## Webhooks
+
+Subscribe the endpoint to the events in [Webhook events](webhooks.md#subscriptions). Each reports what Stripe
+said at the event's time (`created`), never the time it arrived:
+
+- **Subscription events** report the state: `trialing` and `active` are `active`; `past_due`, `unpaid` and
+  `paused` are `past_due`; `incomplete` stays `incomplete`; `canceled` and `incomplete_expired` are `canceled`.
+  The period comes from the subscription item. When the subscription has a schedule, the provider reads the
+  schedule once, so a scheduled downgrade is reported as the state's pending change; if it cannot be read, the
+  webhook answers 503 and Stripe retries. aFina keeps the newest state per subscription, whatever order the events
+  arrive in.
+- **A paid invoice** opens one aFina payment, keyed by its PaymentIntent, and publishes
+  `SubscriptionInvoicePaid` with the billing reason (`create`, `cycle`, `update`), the service period and the
+  price. If the event does not include the invoice's payments, they are listed once
+  (`GET /v1/invoice_payments`). The invoice must be paid by exactly one PaymentIntent whose amount and currency
+  match the invoice; otherwise the event is quarantined for an operator. `PaymentCaptured` waits until the
+  subscriptions package allocates the invoice to the order of its period. A zero invoice (a trial or a full
+  discount) moves no money and records nothing.
+- **A failed attempt** (`invoice.payment_failed`, or `invoice.payment_action_required` as
+  `authentication_required`) publishes `SubscriptionInvoiceFailed` once per attempt number. Failures after the
+  invoice is paid change nothing.
+- Subscriptions and invoices without metadata `afina_local_ref` belong to another integration and are ignored.
+  An authentic event of ours that cannot be read safely (an unknown status, several items, a missing period) is
+  quarantined as `invalid_event`, never guessed.
+
+## Refunds
+
+A paid period is refunded through aFina like any payment, from the order of that period: the refund goes to the
+invoice's PaymentIntent and leaves the other periods untouched. See [Refunds](refunds.md). A refund of a
+subscription invoice made in the Stripe Dashboard is not linked: Stripe does not put aFina's payment id on an
+invoice's PaymentIntent.
+
+## Restricted key
+
+Besides the access in the [Quick start](../README.md#quick-start), a restricted key needs write access to
+Subscriptions and Subscription Schedules and read access to Prices and Invoices (invoice payments).

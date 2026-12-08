@@ -32,3 +32,17 @@ is. Only the failure code is kept from a failed PaymentIntent, never its message
 details. Paying again after a failure opens a new Checkout Session under the next attempt key.
 An expired Checkout never counts toward aFina's failed attempts limit, so abandoned sessions
 never lock an order; only declines and refused creates do.
+
+A Checkout Session in `subscription` mode records nothing itself: its subscription and invoice events do.
+
+## Subscriptions
+
+| Stripe event | Result |
+|---|---|
+| `customer.subscription.created`, `.updated`, `.deleted`, `.trial_will_end`, `.paused`, `.resumed`, `.pending_update_applied`, `.pending_update_expired` | the subscription's state at the event time: one `SubscriptionChanged` when it changed |
+| `invoice.paid` | capture keyed by the invoice's PaymentIntent: one payment per invoice, one `SubscriptionInvoicePaid`; `PaymentCaptured` once the invoice is allocated to its order |
+| `invoice.payment_failed` | failed attempt `failure:<invoice id>:<attempt>`: one `SubscriptionInvoiceFailed` per attempt |
+| `invoice.payment_action_required` | the same, with reason `authentication_required` |
+| `invoice.finalized` | nothing: no money moved |
+
+See [Subscriptions](subscriptions.md) for the mapping of statuses, periods and prices.
