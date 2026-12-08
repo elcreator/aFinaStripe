@@ -307,10 +307,10 @@ function stripeRichPhase(array $over = [], array $item = []): array
 
     return $over + [
         'start_date' => $start, 'end_date' => $end, 'currency' => 'eur', 'add_invoice_items' => [], 'application_fee_percent' => null,
-        'automatic_tax' => ['enabled' => true, 'disabled_reason' => null, 'liability' => ['type' => 'self']],
+        'automatic_tax' => ['enabled' => false, 'disabled_reason' => null, 'liability' => null],
         'billing_cycle_anchor' => null, 'billing_thresholds' => null, 'collection_method' => 'send_invoice',
         'default_payment_method' => 'pm_FakeCard', 'default_tax_rates' => [['id' => 'txr_FakeVat', 'object' => 'tax_rate', 'percentage' => 23.0]],
-        'description' => null, 'discounts' => [['coupon' => null, 'discount' => 'di_FakeLoyal', 'promotion_code' => null]],
+        'description' => null, 'discounts' => [['coupon' => 'FAKELOYAL', 'discount' => 'di_FakeLoyal', 'promotion_code' => null]],
         'invoice_settings' => ['account_tax_ids' => null, 'days_until_due' => 14, 'issuer' => ['type' => 'self']],
         'metadata' => ['tier' => 'gold'], 'on_behalf_of' => null, 'proration_behavior' => 'create_prorations', 'transfer_data' => null,
         'trial_end' => null,
@@ -334,7 +334,7 @@ it('carries the discount, tax rates and settings of the current phase into both 
 
     $result = stripeRecurring()->schedulePriceChange(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_SILVER, 'down:rich');
     $settings = [
-        'automatic_tax' => ['enabled' => true, 'liability' => ['type' => 'self']],
+        'automatic_tax' => ['enabled' => 'false'],
         'collection_method' => 'send_invoice',
         'currency' => 'eur',
         'default_payment_method' => 'pm_FakeCard',
@@ -350,6 +350,41 @@ it('carries the discount, tax rates and settings of the current phase into both 
             $settings + ['items' => [['price' => STRIPE_PRICE_GOLD, 'quantity' => 3] + $item], 'start_date' => $start, 'end_date' => $end],
             $settings + ['items' => [['price' => STRIPE_PRICE_SILVER, 'quantity' => 3] + $item], 'duration' => ['interval' => 'month', 'interval_count' => 1]],
         ]);
+});
+
+it('builds the phases from a schedule the subscription already has, carrying its settings', function () {
+    [$start, $end] = stripePeriod();
+    $phase = stripeRichPhase(['discounts' => [], 'default_tax_rates' => ['txr_FakeVat'], 'collection_method' => null, 'invoice_settings' => null], ['quantity' => 2]);
+    $schedule = stripeRichSchedule($phase);
+    $schedule['phases'][] = ['start_date' => $end, 'end_date' => $end + 30 * 86400, 'items' => [['price' => 'price_1FakeBronze', 'quantity' => 2]]];
+    $this->http->reply(stripeSubRead(['schedule' => $schedule], ['quantity' => 2]))
+        ->reply(stripePrice(STRIPE_PRICE_SILVER))
+        ->reply(stripeSchedule())
+        ->reply(stripeSubRead(['schedule' => stripeSchedule()], ['quantity' => 2]));
+
+    $result = stripeRecurring()->schedulePriceChange(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_SILVER, 'down:existing-rich');
+    $settings = ['automatic_tax' => ['enabled' => 'false'], 'currency' => 'eur', 'default_payment_method' => 'pm_FakeCard',
+        'default_tax_rates' => ['txr_FakeVat'], 'metadata' => ['tier' => 'gold']];
+    $item = ['metadata' => ['seat' => 'main'], 'tax_rates' => ['txr_FakeReduced']];
+
+    expect($result->status)->toBe(OutcomeStatus::CONFIRMED)
+        ->and(stripeRequestLines($this->http))->toBe(['GET /v1/subscriptions/' . STRIPE_SUB, 'GET /v1/prices/' . STRIPE_PRICE_SILVER,
+            'POST /v1/subscription_schedules/sub_sched_FakeDown', 'GET /v1/subscriptions/' . STRIPE_SUB])
+        ->and($this->http->requests[2]['params']['phases'])->toEqual([
+            $settings + ['items' => [['price' => STRIPE_PRICE_GOLD, 'quantity' => 2] + $item], 'start_date' => $start, 'end_date' => $end],
+            $settings + ['items' => [['price' => STRIPE_PRICE_SILVER, 'quantity' => 2] + $item], 'duration' => ['interval' => 'month', 'interval_count' => 1]],
+        ]);
+});
+
+it('cancels a subscription whose item has no quantity, which only a price change needs', function () {
+    $sub = stripeSub();
+    unset($sub['items']['data'][0]['quantity']);
+    $this->http->reply($sub)->reply(['cancel_at_period_end' => true] + $sub)->reply(['cancel_at_period_end' => true] + $sub);
+
+    $result = stripeRecurring()->cancel(stripeBillingContext(), STRIPE_SUB, true, 'cancel:bare');
+
+    expect($result->status)->toBe(OutcomeStatus::CONFIRMED)
+        ->and(stripeRequestLines($this->http))->toBe(['GET /v1/subscriptions/' . STRIPE_SUB, 'POST /v1/subscriptions/' . STRIPE_SUB, 'GET /v1/subscriptions/' . STRIPE_SUB]);
 });
 
 it('keeps a trial that ends with the period in the current phase only', function () {

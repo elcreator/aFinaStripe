@@ -41,11 +41,12 @@ part of the Stripe Price (for example `tax_behavior=inclusive`).
 - **What a downgrade keeps.** Both phases are built from the current phase as Stripe holds it (made from the
   subscription when it has no schedule yet): quantity, applied discounts, default and item tax rates, automatic
   tax, collection method, default payment method, invoice settings, billing cycle anchor, Connect fields and
-  metadata. The new phase differs only in the price; a trial stays in the current phase. What cannot be carried
-  safely is refused, and a schedule made for that change is released again:
+  metadata. The new phase differs only in the price; a trial stays in the current phase. The schedule's default
+  settings are not touched, so both phases keep inheriting them. What cannot be carried safely is refused, and a
+  schedule made for that change is released again (two writes, so Stripe sends its schedule webhooks):
   - `trial_spans_change`: the trial ends after the period end;
-  - `discount_not_carried`: a coupon or promotion code not yet applied as a discount, which a new phase would
-    apply again;
+  - `discount_not_carried`: a coupon or promotion code with no applied discount behind it; in a new phase
+    Stripe would redeem it into a new discount, restarting it;
   - `unsupported_schedule`: one-off invoice items on the current phase, or a phase setting this provider does
     not know.
 - **Checks before writing.** The key mode must match the connection and the caller's environment; the

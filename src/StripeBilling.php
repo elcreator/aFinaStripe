@@ -337,7 +337,12 @@ final class StripeBilling
             throw new BillingRejection('subscription_not_managed');
         }
 
-        self::item($sub);
+        try {
+            StripeBillingEvents::item($sub);
+        } catch (FinanceException) {
+            throw new BillingRejection('unsupported_subscription_shape');
+        }
+
         $schedule = is_array($raw['schedule'] ?? null) ? StripeBillingEvents::minimalSchedule($raw['schedule']) : null;
 
         if ($sub['schedule'] !== null && $schedule === null) {
