@@ -9,7 +9,9 @@ the captured amount.
 - aFina reserves the amount first, then the provider sends `POST /v1/refunds` for the payment's
   PaymentIntent. The request carries an `Idempotency-Key` derived from aFina's refund key, the
   amount, and only opaque references as metadata: `afina_refund` (aFina refund id) and
-  `afina_payment` (aFina payment id). The manager's note is never sent. Stripe's reason
+  `afina_payment` (aFina payment id). When the refund names order lines, they are added as
+  `afina_lines` (JSON of line key, quantity and amount), or as `afina_lines_count` when the JSON is
+  longer than 500 characters; the amount stays the refund's own. The manager's note is never sent. Stripe's reason
   `requested_by_customer` is sent only when the note is exactly that code.
 - Before anything is sent, the key mode (`sk_test_`/`sk_live_`) must match the payment's
   environment and the connection, and the connection's account must be the payment's. Otherwise

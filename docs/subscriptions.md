@@ -18,8 +18,9 @@ part of the Stripe Price (for example `tax_behavior=inclusive`).
 
 | Call | Stripe | Result |
 |---|---|---|
-| `checkout()` | `POST /v1/checkout/sessions` with `mode=subscription`, the price and quantity, card payments | pending, with the Checkout page to redirect to |
-| `changePriceNow()` (upgrade, monthly to yearly) | `POST /v1/subscriptions/{id}` with `proration_behavior=always_invoice` and `payment_behavior=pending_if_incomplete` | confirmed with the new price; pending while the prorated invoice waits for payment |
+| `checkout()` | `POST /v1/checkout/sessions` with `mode=subscription`, the price and quantity, card payments | pending, with the Checkout page to redirect to and Stripe's `expires_at` as `expiresAt` |
+| `expireCheckout()` | `GET /v1/checkout/sessions/{id}`, then `POST /v1/checkout/sessions/{id}/expire` while it is open | confirmed when closed or already expired; rejected `checkout_completed` when the customer finished it |
+| `changePriceNow()` (upgrade, monthly to yearly), with or without `whenPaid` | `POST /v1/subscriptions/{id}` with `proration_behavior=always_invoice` and `payment_behavior=pending_if_incomplete` | confirmed with the new price; pending while the prorated invoice waits for payment, the state naming it as `pendingUpdate` |
 | `schedulePriceChange()` (downgrade) | a Subscription Schedule: the current price until the period end, then the new one, `end_behavior=release` | confirmed, the state carries the pending change and its date |
 | `cancel()` at the period end | `cancel_at_period_end=true` | confirmed, access stays until the period end |
 | `cancel()` now | `DELETE /v1/subscriptions/{id}` | confirmed, canceled |
@@ -33,7 +34,15 @@ part of the Stripe Price (for example `tax_behavior=inclusive`).
 - **Upgrade.** The renewal date stays, and the difference is invoiced at once. With
   `pending_if_incomplete` Stripe keeps the old price until that invoice is paid, so a declined card upgrades
   nothing. The item keeps its quantity. An upgrade drops a downgrade scheduled before. To the current price it
-  only drops that downgrade.
+  only drops that downgrade. Meanwhile the state keeps the old price and names the new one and the unpaid
+  invoice (the subscription's `latest_invoice`) as `pendingUpdate`. Once it is paid
+  (`customer.subscription.pending_update_applied`) or not paid in time (`pending_update_expired`) the next state
+  carries the new or the old price, without a pending update. Stripe always works this way, so
+  `changePriceNow(whenPaid: true)` and the plain call send the same request.
+- **Closing a Checkout.** `expireCheckout()` closes only a subscription Checkout this site opened (others are
+  refused as `unsupported_checkout`, an unknown one as `resource_missing`). It reads the session first, so a
+  repeat answers from its status without writing; a session finished between the read and the write is read
+  again. Nothing is charged or refunded.
 - **Downgrade.** Stripe applies the new price at the period end itself, so the renewal is billed at the lower
   price whatever the site does. A new scheduled change replaces the previous one. A subscription that cancels at
   the period end is refused (`subscription_canceling`); resume it first. Canceling at the period end drops a
@@ -66,8 +75,9 @@ part of the Stripe Price (for example `tax_behavior=inclusive`).
 Subscribe the endpoint to the events in [Webhook events](webhooks.md#subscriptions). Times come from Stripe, never
 from the time an event arrived:
 
-- **Subscription events** report the state: `trialing` and `active` are `active`; `past_due`, `unpaid` and
-  `paused` are `past_due`; `incomplete` stays `incomplete`; `canceled` and `incomplete_expired` are `canceled`.
+- **Subscription events** report the state: `trialing` stays `trialing` with `trial_end` as `trialEndsAt` (aFina
+  shows it as `active` while `subscriptions.trialing_as_active` is on, the default); `active` is `active`;
+  `past_due`, `unpaid` and `paused` are `past_due`; `incomplete` stays `incomplete`; `canceled` and `incomplete_expired` are `canceled`.
   The period comes from the subscription item. An event is a snapshot that may arrive late, so the provider reads
   the subscription again with its schedule (`GET /v1/subscriptions/{id}?expand[]=schedule`) and reports that
   state, timed by the response `Date`. A late event then reports what Stripe holds now and cannot undo a change
@@ -93,7 +103,15 @@ from the time an event arrived:
 ## Refunds
 
 A paid period is refunded through aFina like any payment, from the order of that period: the refund goes to the
-invoice's PaymentIntent and leaves the other periods untouched. See [Refunds](refunds.md).
+invoice's PaymentIntent and leaves the other periods untouched, and `PaymentRefunded` names the invoice as
+`invoice_ref`. Order lines the refund names go to Stripe as metadata `afina_lines` (JSON), or as
+`afina_lines_count` when they do not fit a metadata value; they never change the amount. See [Refunds](refunds.md).
+
+A refund never cancels the subscription. A package that refunds a period and then ends the subscription calls
+`cancel()` itself and follows aFina's
+[required pattern for a cancel after a refund](https://github.com/elcreator/aFina/blob/main/docs/integration/subscriptions-saas.md#required-pattern-cancel-at-the-provider-after-a-refund):
+remember the cancel with the refund, retry it with a new key, alert the operator until it is confirmed, and never
+refund again.
 
 A refund of a period made in the Stripe Dashboard is linked through the invoice its PaymentIntent paid. With
 `cms.settings.aFinaStripe.refunds.dashboard` = `webhook` (the default) it is recorded at once and
