@@ -120,6 +120,12 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
     private const META_PAYMENT = 'afina_payment';
 
+    /** Refund metadata naming the order lines a refund returns (RefundRequest::$lines), as JSON; informative only. */
+    private const META_LINES = 'afina_lines';
+
+    /** Refund metadata counting those lines instead, when their JSON is longer than a Stripe metadata value. */
+    private const META_LINES_COUNT = 'afina_lines_count';
+
     /** Most pages of a PaymentIntent's refunds findRefund() reads before answering unknown. */
     private const REFUND_LOOKUP_PAGES = 10;
 
@@ -413,7 +419,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             $params = [
                 'payment_intent' => $request->captureRef,
                 'amount' => StripeAmount::toStripe($request->money),
-                'metadata' => [self::META_REFUND => $request->refundId, self::META_PAYMENT => $request->paymentId],
+                'metadata' => [self::META_REFUND => $request->refundId, self::META_PAYMENT => $request->paymentId] + self::linesMetadata($request->lines),
             ];
 
             // Only Stripe's own code goes out: the manager's free text may hold personal data.
@@ -675,6 +681,24 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     }
 
     /** @return string|null a rejection code when a refund cannot be sent (or looked up) with this key at all */
+    /**
+     * The order lines as refund metadata; nothing without lines, so a refund sent before they existed replays under
+     * its idempotency key with the same parameters. The amount stays the refund's own.
+     *
+     * @param list<\Elcreator\aFina\Events\Payments\PaymentLine> $lines
+     * @return array<string, string>
+     */
+    private static function linesMetadata(array $lines): array
+    {
+        if ($lines === []) {
+            return [];
+        }
+
+        $json = json_encode(array_map(static fn ($line) => $line->toArray(), $lines), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+
+        return mb_strlen($json) <= 500 ? [self::META_LINES => $json] : [self::META_LINES_COUNT => (string) count($lines)];
+    }
+
     private static function refundRejection(RefundRequest $request, string $secret): ?string
     {
         if ($secret === '') {

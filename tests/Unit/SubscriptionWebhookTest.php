@@ -441,10 +441,12 @@ it('refunds one paid period through aFina, leaving the other period untouched', 
         ->and($post['metadata']['afina_payment'])->toBe($second->uuid)
         ->and($outcome->refundId)->not->toBeEmpty()
         ->and($refunded)->toHaveCount(1)
-        ->and(json_decode($refunded[0]->payload, true))->toMatchArray(['payment_id' => $second->uuid, 'amount_minor' => 1490])
+        ->and(json_decode($refunded[0]->payload, true))->toMatchArray(['payment_id' => $second->uuid, 'amount_minor' => 1490, 'invoice_ref' => 'in_1FakePeriod2'])
         ->and((int) stripeFinancePayment($second->uuid)->refunded_minor)->toBe(1490)
         ->and((int) stripeInvoicePaymentRow('in_1FakePeriod1')->refunded_minor)->toBe(0)
-        ->and(stripeInvoicePaymentRow('in_1FakePeriod1')->order_local_id)->toBe('901');
+        ->and(stripeInvoicePaymentRow('in_1FakePeriod1')->order_local_id)->toBe('901')
+        // A refund never touches the subscription: ending it is the caller's separate cancel().
+        ->and(array_filter(stripeRequestLines($this->http), static fn ($l) => str_contains($l, '/v1/subscriptions')))->toBe([]);
 });
 
 it('normalizes invoice facts with the PaymentIntent as payment and fact, and failures keyed by invoice and attempt', function () {
