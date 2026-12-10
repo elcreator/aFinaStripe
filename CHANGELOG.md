@@ -8,9 +8,6 @@ tags and pull requests.
 
 ### Added
 
-- Requires aFina 0.1.15 for its recurring contract: a Stripe trial is reported as `trialing` with
-  `trial_end` as `trialEndsAt`, no longer as `active`; aFina shows it as active while
-  `subscriptions.trialing_as_active` is on (the default), so consumers see what they saw before.
 - `ExpiresCheckout`: subscription checkouts carry Stripe's `expires_at`, and `expireCheckout()` closes
   an open subscription Checkout of this site (confirmed when already expired, `checkout_completed`
   when the customer finished it, `unsupported_checkout` for any other session).
@@ -25,7 +22,10 @@ tags and pull requests.
 
 ### Changed
 
-- Requires aFina 0.1.10, which tells the provider which refunds of a payment it has already recorded,
+- Requires aFina 0.1.15 for its recurring contract. A Stripe trial is reported as `trialing` with
+  `trial_end` as `trialEndsAt`, no longer as `active`; aFina shows it as active while
+  `subscriptions.trialing_as_active` is on (the default), so consumers see what they saw before.
+- Requires aFina 0.1.10 (now 0.1.15, above), which tells the provider which refunds of a payment it has already recorded,
   links each Stripe refund to one aFina refund, and reserves pending refunds made outside aFina.
 - `refunds.dashboard = manual`: a site refund adopts the held Dashboard refund of exactly its
   amount, partial or full. If several have that amount, the oldest goes first. A Stripe refund

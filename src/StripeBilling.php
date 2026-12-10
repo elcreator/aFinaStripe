@@ -113,6 +113,7 @@ final class StripeBilling
     {
         $secret = (string) $request->credentials->get('secret_key');
         $ref = $request->checkoutRef;
+        $sent = false;
 
         try {
             $rejection = self::rejection($request->connection, $request->context, $secret)
@@ -128,6 +129,8 @@ final class StripeBilling
             if ($answer !== null) {
                 return $answer;
             }
+
+            $sent = true;
 
             try {
                 $session = $client->checkout->sessions->expire($ref, [], ['idempotency_key' => StripeProvider::stripeIdempotencyKey($request->idempotencyKey)]);
@@ -145,7 +148,8 @@ final class StripeBilling
         } catch (\Throwable $e) {
             [$status, $code] = ($this->classify)($e, $secret);
 
-            return new SubscriptionCheckout($status, $ref, errorCode: $code);
+            // Before the expire is sent nothing changed, so a failed read refuses, as the other calls do.
+            return new SubscriptionCheckout($sent ? $status : OutcomeStatus::REJECTED, $ref, errorCode: $code);
         }
     }
 

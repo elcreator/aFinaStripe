@@ -95,6 +95,14 @@ it('refuses an unknown session, a payment session and a reference that is not St
         ->and($this->http->requests)->toHaveCount(2);
 });
 
+it('refuses when the session cannot be read, before sending the expire', function () {
+    $this->http->timeout();
+
+    $result = stripeRecurring()->expireCheckout(stripeBillingContext(), 'cs_test_Sub1', 'reopen:unread');
+
+    expect([$result->status, $result->errorCode])->toBe([OutcomeStatus::REJECTED, 'connection_error'])->and($this->http->requests)->toHaveCount(1);
+});
+
 it('is unknown when the expire is not answered', function () {
     $this->http->reply(stripeSubSession())->timeout();
 

@@ -96,6 +96,20 @@ it('keeps a change answered in the same second when the event from before it arr
         ->and(array_map(static fn ($e) => $e->payload['price_ref'], stripeBillingEvents(SubscriptionContract::CHANGED)))->toBe([STRIPE_PRICE_GOLD]);
 });
 
+it('reports a pending update from an event, the invoice expanded or not', function () {
+    $update = ['expires_at' => Carbon::now()->getTimestamp() + 82800, 'subscription_items' => [
+        ['id' => 'si_FakeItem1', 'object' => 'subscription_item', 'quantity' => 1, 'price' => STRIPE_PRICE_GOLD],
+    ]];
+    stripeSubDeliver('evt_sub_pu', 'customer.subscription.updated', stripeSub(['pending_update' => $update,
+        'latest_invoice' => ['id' => 'in_1FakeTopUp', 'object' => 'invoice']], ['price' => STRIPE_PRICE_SILVER]));
+    $changed = stripeBillingEvents(SubscriptionContract::CHANGED);
+
+    expect($changed)->toHaveCount(1)
+        ->and($changed[0]->payload['price_ref'])->toBe(STRIPE_PRICE_SILVER)
+        ->and($changed[0]->payload['pending_update'] ?? null)->toMatchArray(['invoice_id' => 'in_1FakeTopUp', 'price_ref' => STRIPE_PRICE_GOLD])
+        ->and(stripeStoredState()->pendingUpdate?->invoiceRef)->toBe('in_1FakeTopUp');
+});
+
 it('maps every Stripe status onto the kernel five', function (string $stripe, string $kernel) {
     stripeSubDeliver('evt_sub_' . $stripe, 'customer.subscription.updated', stripeSub(['status' => $stripe]));
 
