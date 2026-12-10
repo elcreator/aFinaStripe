@@ -150,8 +150,61 @@ it('keeps the old price while the top-up waits for payment, answering pending', 
     $result = stripeRecurring()->changePriceNow(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_GOLD, 'upgrade:pending');
 
     expect($result->status)->toBe(OutcomeStatus::PENDING)
-        ->and($this->app->make(SubscriptionStates::class)->find($this->connection->id(), STRIPE_SUB)->priceRef)->toBe(STRIPE_PRICE_SILVER);
+        ->and($this->app->make(SubscriptionStates::class)->find($this->connection->id(), STRIPE_SUB)->priceRef)->toBe(STRIPE_PRICE_SILVER)
+        // A pending update without its items names no price: still pending, but no pending update to report.
+        ->and($result->state->pendingUpdate)->toBeNull();
 });
+
+/** A Stripe pending update to $price, applied once latest_invoice is paid. */
+function stripePendingUpdate(string $price): array
+{
+    return ['pending_update' => ['expires_at' => Carbon::now()->getTimestamp() + 82800, 'subscription_items' => [
+        ['id' => 'si_FakeItem1', 'object' => 'subscription_item', 'quantity' => 1, 'price' => stripePrice($price)],
+    ]], 'latest_invoice' => 'in_1FakeTopUp'];
+}
+
+it('changes the price only once the top-up is paid, naming the unpaid invoice meanwhile', function () {
+    $this->http->reply(stripeSubRead([], ['price' => STRIPE_PRICE_SILVER]))
+        ->reply(stripePrice(STRIPE_PRICE_GOLD))
+        ->reply(stripeSub(stripePendingUpdate(STRIPE_PRICE_GOLD), ['price' => STRIPE_PRICE_SILVER]))
+        ->reply(stripeSubRead(stripePendingUpdate(STRIPE_PRICE_GOLD), ['price' => STRIPE_PRICE_SILVER]));
+
+    $result = stripeRecurring()->changePriceNow(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_GOLD, 'upgrade:paid', whenPaid: true);
+    $changed = stripeBillingEvents(SubscriptionContract::CHANGED);
+
+    expect(stripeRecurring()->canChangePriceWhenPaid(stripeBillingContext()))->toBeTrue()
+        ->and($result->status)->toBe(OutcomeStatus::PENDING)
+        ->and($this->http->requests[2]['params'])->toMatchArray(['proration_behavior' => 'always_invoice', 'payment_behavior' => 'pending_if_incomplete'])
+        ->and($result->state->priceRef)->toBe(STRIPE_PRICE_SILVER)
+        ->and([$result->state->pendingUpdate?->priceRef, $result->state->pendingUpdate?->invoiceRef])->toBe([STRIPE_PRICE_GOLD, 'in_1FakeTopUp'])
+        ->and($changed)->toHaveCount(1)
+        ->and($changed[0]->payload)->toMatchArray(['price_ref' => STRIPE_PRICE_SILVER]);
+
+    $pending = $changed[0]->payload['pending_update'] ?? null;
+    expect($pending)->toMatchArray(['invoice_id' => 'in_1FakeTopUp', 'price_ref' => STRIPE_PRICE_GOLD]);
+});
+
+it('reports the paid top-up as the new price and an expired one as the old, both without a pending update', function (string $type, string $price) {
+    $this->http->reply(stripeSubRead([], ['price' => STRIPE_PRICE_SILVER]))
+        ->reply(stripePrice(STRIPE_PRICE_GOLD))
+        ->reply(stripeSub(stripePendingUpdate(STRIPE_PRICE_GOLD), ['price' => STRIPE_PRICE_SILVER]))
+        ->reply(stripeSubRead(stripePendingUpdate(STRIPE_PRICE_GOLD), ['price' => STRIPE_PRICE_SILVER]));
+    stripeRecurring()->changePriceNow(stripeBillingContext(), STRIPE_SUB, STRIPE_PRICE_GOLD, 'upgrade:' . $type, whenPaid: true);
+
+    Carbon::setTestNow(Carbon::now()->addMinutes(5));
+    stripeSubDeliver('evt_' . $type, 'customer.subscription.' . $type, stripeSub(['latest_invoice' => 'in_1FakeTopUp'], ['price' => $price]), 10);
+    $changed = stripeBillingEvents(SubscriptionContract::CHANGED);
+    $state = $this->app->make(SubscriptionStates::class)->find($this->connection->id(), STRIPE_SUB);
+
+    expect($changed)->toHaveCount(2)
+        ->and($changed[1]->payload['price_ref'])->toBe($price)
+        ->and($changed[1]->payload)->not->toHaveKey('pending_update')
+        ->and($state->priceRef)->toBe($price)
+        ->and($state->pendingUpdate)->toBeNull();
+})->with([
+    'paid' => ['pending_update_applied', STRIPE_PRICE_GOLD],
+    'not paid in time' => ['pending_update_expired', STRIPE_PRICE_SILVER],
+]);
 
 it('rejects a declined top-up, is unknown after a lost answer, and rejects when even the first read fails', function () {
     $this->http->reply(stripeSubRead([], ['price' => STRIPE_PRICE_SILVER]))->reply(stripePrice(STRIPE_PRICE_GOLD))

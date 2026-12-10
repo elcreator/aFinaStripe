@@ -5,11 +5,14 @@ namespace Elcreator\aFinaStripe;
 use Carbon\Carbon;
 use Elcreator\aFina\Connections\ConnectionInterface;
 use Elcreator\aFina\Events\Money;
+use Elcreator\aFina\Finance\Contracts\ChangesPriceWhenPaid;
+use Elcreator\aFina\Finance\Contracts\ExpiresCheckout;
 use Elcreator\aFina\Finance\Contracts\PaymentProviderInterface;
 use Elcreator\aFina\Finance\Contracts\RecoversCreate;
 use Elcreator\aFina\Finance\Contracts\RecurringProvider;
 use Elcreator\aFina\Finance\Contracts\Refundable;
 use Elcreator\aFina\Finance\Contracts\WebhookPaymentProvider;
+use Elcreator\aFina\Finance\Data\CheckoutExpiryRequest;
 use Elcreator\aFina\Finance\Data\FactKind;
 use Elcreator\aFina\Finance\Data\OutcomeStatus;
 use Elcreator\aFina\Finance\Data\PaymentRequest;
@@ -57,7 +60,8 @@ use Stripe\WebhookSignature;
  * calls, StripeBillingEvents for their webhooks). Webhook handling is verified and normalized here.
  * Captures come only from verified webhooks.
  */
-final class StripeProvider implements PaymentProviderInterface, WebhookPaymentProvider, RecoversCreate, Refundable, RecurringProvider
+final class StripeProvider implements PaymentProviderInterface, WebhookPaymentProvider, RecoversCreate, Refundable, RecurringProvider,
+    ExpiresCheckout, ChangesPriceWhenPaid
 {
     public const ID = 'stripe';
 
@@ -208,6 +212,16 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     public function changePriceNow(SubscriptionRequest $request): SubscriptionResult
     {
         return $this->billing()->changePriceNow($request);
+    }
+
+    public function changePriceWhenPaid(SubscriptionRequest $request): SubscriptionResult
+    {
+        return $this->billing()->changePriceNow($request);
+    }
+
+    public function expireCheckout(CheckoutExpiryRequest $request): SubscriptionCheckout
+    {
+        return $this->billing()->expireCheckout($request);
     }
 
     public function schedulePriceChange(SubscriptionRequest $request): SubscriptionResult
