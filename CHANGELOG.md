@@ -6,6 +6,10 @@ tags and pull requests.
 
 ## [Unreleased]
 
+### Changed
+
+- README starts with a one-sentence pitch.
+
 ### Added
 
 - `ExpiresCheckout`: subscription checkouts carry Stripe's `expires_at`, and `expireCheckout()` closes

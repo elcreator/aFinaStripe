@@ -1,8 +1,8 @@
 # aFinaStripe
 
-A Stripe payment provider for the aFina Finance layer on Evolution CMS. It opens a hosted
-Stripe Checkout Session, and the payer is redirected to Stripe. Card and bank details never
-reach your server. Money is recorded only from verified Stripe webhooks.
+aFinaStripe helps Evolution CMS shop owners take card and SEPA Direct Debit payments, and refund and subscribe them, without card data
+touching their server, by opening hosted Stripe Checkout Sessions and recording money only from verified Stripe webhooks through
+the [aFina](https://github.com/elcreator/aFina) Finance layer.
 
 ## Features
 
@@ -27,7 +27,7 @@ reach your server. Money is recorded only from verified Stripe webhooks.
 - PHP 8.3+ with `ext-json`
 - Evolution CMS 3.5.9+
 - aFina (`elcreator/afina`) 0.1.15 or later with its Finance layer, and the CMS scheduler running
-  every minute (see "Scheduled tasks" in aFina's README)
+  every minute (see aFina's "Scheduled tasks" in its operations docs)
 - A Stripe account
 - Optional: sCommerce, to offer the methods at checkout
 
@@ -90,7 +90,7 @@ composer require elcreator/afinastripe
 [![Card payment](https://raw.githubusercontent.com/elcreator/videoassets/main/evo-shop-demo/03-card-payment.webp)](https://raw.githubusercontent.com/elcreator/videoassets/main/evo-shop-demo/03-card-payment.mp4)
 
 Stripe Checkout (the local mock) takes the payment, the signed webhook reaches aFina, the worker
-books it and the thank-you page turns paid. More clips of aFinaStripe on the evo-shop-demo stand:
+books it and the thank-you page turns paid. More clips of aFinaStripe on the [evo-shop-demo](https://github.com/elcreator/evo-shop-demo) stand:
 [docs/videos.md](docs/videos.md).
 
 ## Contributing
