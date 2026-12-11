@@ -168,3 +168,19 @@ it('leaves aFina working without this package: the registry has no stripe', func
     }
     expect($kernel)->not->toContain('aFinaStripe');
 });
+
+it('registers nothing in the Finance registry when the package is disabled', function () {
+    $this->app['config']->set('cms.settings.aFinaStripe.enabled', false);
+    (new aFinaStripeServiceProvider($this->app))->register();
+
+    expect($this->app->make(ProviderRegistry::class)->has('stripe'))->toBeFalse()
+        ->and($this->app->bound(StripeProvider::class))->toBeFalse();
+});
+
+it('is enabled by default and registers when enabled is true', function () {
+    expect(aFinaStripeServiceProvider::defaults()['enabled'])->toBeTrue();
+    $this->app['config']->set('cms.settings.aFinaStripe.enabled', true);
+    (new aFinaStripeServiceProvider($this->app))->register();
+
+    expect($this->app->make(ProviderRegistry::class)->has('stripe'))->toBeTrue();
+});

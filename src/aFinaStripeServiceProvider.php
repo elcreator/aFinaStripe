@@ -16,6 +16,11 @@ class aFinaStripeServiceProvider extends ServiceProvider
 
     public function register(): void
     {
+        // The package keeps no data-subject listeners; a disabled package registers nothing in the core.
+        if (!self::enabled($this->app)) {
+            return;
+        }
+
         $register = static function (ProviderRegistry $registry): void {
             if (!$registry->has(StripeProvider::ID)) {
                 $registry->registerProvider(StripeProvider::manifestDefinition(), StripeProvider::class);
@@ -42,6 +47,12 @@ class aFinaStripeServiceProvider extends ServiceProvider
     public static function defaults(): array
     {
         return require dirname(__DIR__) . '/config/aFinaStripe.php';
+    }
+
+    /** Whether the package is on (`enabled` in config/aFinaStripe.php, env AFINASTRIPE_ENABLED). */
+    public static function enabled($app): bool
+    {
+        return (bool) $app['config']->get('cms.settings.' . self::NAME . '.enabled', self::defaults()['enabled']);
     }
 
     public function boot(): void

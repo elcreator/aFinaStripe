@@ -29,6 +29,7 @@ the queue worker (and clear the config cache if the site caches config) after a 
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `enabled` | bool | `true` (env `AFINASTRIPE_ENABLED`) | `false` turns the package off: no payment provider is registered, so Stripe webhooks are rejected and no payment is created. Migrations, config and lang stay. See [Turning the package off](../README.md#turning-the-package-off). |
 | `refunds.dashboard` | string: `webhook` or `manual` | `webhook` | How a refund made in the Stripe Dashboard is handled. `webhook` records it from its webhooks; `manual` holds it for the operator, and a site refund of the same amount adopts it. Any other value acts as `manual`. See [Dashboard refunds](refunds.md#dashboard-refunds). |
 
 ## Environment variables
@@ -37,6 +38,7 @@ Set in the process environment of the web server and of the queue worker. Restar
 
 | Variable | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `AFINASTRIPE_ENABLED` | bool | `true` | Sets `enabled`. `false` turns the package off, for example on a staging copy of a live site. |
 | `AFINA_STRIPE_API_BASE` | URL | unset | Sends Stripe API calls to this base URL (for example stripe-mock). Applies to test keys (`sk_test_`) only, so a live key is never sent anywhere but Stripe. An invalid URL is ignored. See [Testing against stripe-mock](testing.md). |
 
 ## Kernel options this package reads

@@ -73,6 +73,19 @@ composer require elcreator/afinastripe
   again). See [Subscriptions](docs/subscriptions.md#refunds).
 - Only subscriptions with exactly one priced item are changed, and only card payments open them.
 
+## Turning the package off
+
+Set `enabled` to `false` (environment variable `AFINASTRIPE_ENABLED=false`) and the package registers
+nothing in the core: no Stripe payment provider, no recurring-payments provider, no polling of
+unfinished Stripe payments. Migrations, config and lang stay. The package keeps no data-subject
+listeners of its own, so aFina's erasure and export still cover everything it stored.
+
+- Stripe webhooks are rejected while the package is off. Stripe retries a failed delivery for up to
+  3 days, so turn the package back on within that time or events are lost.
+- The package has no event consumer of its own, so there is nothing to pause: for a short stop, the
+  Stripe retries above are what recovers the events.
+- A copy of a site for staging: set `AFINASTRIPE_ENABLED=false`.
+
 ## Documentation
 
 - [Configuration reference](docs/configuration.md): every option, where it is set.
