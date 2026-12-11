@@ -5,6 +5,12 @@
  * `cms.settings.aFinaStripe` config; keys it leaves out keep these defaults.
  */
 return [
+    /*
+     * Turns the whole package off when false: no payment provider, so no Stripe webhooks are accepted. Nothing
+     * of the package is registered in the core; migrations, config and lang stay. See README, "Turning the package off".
+     */
+    'enabled' => (bool) env('AFINASTRIPE_ENABLED', true),
+
     'refunds' => [
         /*
          * Refunds made in the Stripe Dashboard, outside aFina:

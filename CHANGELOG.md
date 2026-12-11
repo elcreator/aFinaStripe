@@ -13,6 +13,7 @@ tags and pull requests.
 
 ### Added
 
+- `enabled` config key (`AFINASTRIPE_ENABLED`): `false` registers nothing of the package in the core.
 - `ExpiresCheckout`: subscription checkouts carry Stripe's `expires_at`, and `expireCheckout()` closes
   an open subscription Checkout of this site (confirmed when already expired, `checkout_completed`
   when the customer finished it, `unsupported_checkout` for any other session).
