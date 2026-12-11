@@ -82,10 +82,8 @@ listeners of its own, so aFina's erasure and export still cover everything it st
 
 - Stripe webhooks are rejected while the package is off. Stripe retries a failed delivery for up to
   3 days, so turn the package back on within that time or events are lost.
-- Events published while the package is off are not queued for it and do not arrive after it is
-  turned on again.
-- For a temporary stop, pause the package's consumer in the manager (Deliveries) or disable the
-  connection (`afina:connection:disable`); the queue keeps filling.
+- The package has no event consumer of its own, so there is nothing to pause: for a short stop, the
+  Stripe retries above are what recovers the events.
 - A copy of a site for staging: set `AFINASTRIPE_ENABLED=false`.
 
 ## Documentation
