@@ -3,6 +3,7 @@
 use Carbon\Carbon;
 use Elcreator\aFina\Connections\ConnectionRepository;
 use Elcreator\aFina\Events\Money;
+use Elcreator\aFina\Events\Payments\PaymentLine;
 use Elcreator\aFina\Finance\Contracts\Refundable;
 use Elcreator\aFina\Finance\Data\ExecutionContext;
 use Elcreator\aFina\Finance\Data\OutcomeStatus;
@@ -12,6 +13,7 @@ use Elcreator\aFina\Finance\Data\VerifiedNotification;
 use Elcreator\aFina\Finance\Data\WebhookRequest;
 use Elcreator\aFina\Finance\ProviderRegistry;
 use Elcreator\aFina\Finance\Refunds\PaymentRefunder;
+use Elcreator\aFina\Finance\Refunds\RefundInstruction;
 use Elcreator\aFina\Finance\Refunds\RefundRefusedException;
 use Elcreator\aFina\Finance\Refunds\RefundStatus;
 use Elcreator\aFinaStripe\StripeProvider;
@@ -109,6 +111,25 @@ it('sends reason requested_by_customer only when the manager gave exactly that c
     'another Stripe code' => ['fraudulent', null],
     'empty' => ['', null],
 ]);
+
+it('names the refunded order lines in the refund metadata without changing the amount', function () {
+    [$pay] = stripeRefundCaptured();
+    $this->http->replyUsing(fn () => stripeRefundFor($this->http));
+    $refund = static fn (string $key, array $lines) => \Illuminate\Container\Container::getInstance()->make(PaymentRefunder::class)->refund(
+        new RefundInstruction($pay, new Money(4000, 'EUR'), $key, 'manager:7', '', lines: $lines));
+
+    $refund('refund/813/lines', [new PaymentLine('line-1', 2500, '1'), new PaymentLine('line-2', 1000)]);
+    $many = array_map(static fn (int $i) => new PaymentLine('line-' . str_repeat('x', 30) . $i, 100), range(1, 20));
+    $refund('refund/813/many', $many);
+    stripeRefund($pay, 4000, 'refund/813/none');
+    $posts = array_map(static fn ($p) => $p['params'], stripeRefundPosts($this->http));
+
+    expect($posts[0]['amount'])->toBe(4000)
+        ->and($posts[0]['metadata']['afina_lines'])->toBe('[{"line_key":"line-1","quantity":"1","amount_minor":2500},{"line_key":"line-2","amount_minor":1000}]')
+        ->and($posts[1]['metadata'])->not->toHaveKey('afina_lines')
+        ->and($posts[1]['metadata']['afina_lines_count'])->toBe('20')
+        ->and($posts[2]['metadata'])->not->toHaveKeys(['afina_lines', 'afina_lines_count']);
+});
 
 // refund(): the answer, through the kernel
 

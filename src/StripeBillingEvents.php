@@ -4,6 +4,7 @@ namespace Elcreator\aFinaStripe;
 
 use Elcreator\aFina\Finance\Data\FactKind;
 use Elcreator\aFina\Finance\Data\PendingChange;
+use Elcreator\aFina\Finance\Data\PendingUpdate;
 use Elcreator\aFina\Finance\Data\ProviderFact;
 use Elcreator\aFina\Finance\Data\ProviderFacts;
 use Elcreator\aFina\Finance\Data\SubscriptionInvoice;
@@ -47,9 +48,9 @@ final class StripeBillingEvents
     /** Accepted without a fact: no money moved, and the kernel has no use for a finalized invoice. */
     public const INVOICE_FINALIZED = 'invoice.finalized';
 
-    /** Stripe subscription statuses onto the kernel's four. */
+    /** Stripe subscription statuses onto the kernel's five; aFina shows `trialing` as active while `subscriptions.trialing_as_active` is on. */
     private const STATUSES = [
-        'trialing' => 'active',
+        'trialing' => 'trialing',
         'active' => 'active',
         'past_due' => 'past_due',
         'unpaid' => 'past_due',
@@ -112,7 +113,20 @@ final class StripeBillingEvents
             'ended_at' => self::int($o['ended_at'] ?? null),
             'schedule' => self::id($o['schedule'] ?? null),
             'pending_update' => ($o['pending_update'] ?? null) !== null,
+            // Stripe applies a pending update once latest_invoice is paid; the update names no invoice itself.
+            'pending_price' => self::pendingPrice($o['pending_update'] ?? null),
+            'latest_invoice' => self::id($o['latest_invoice'] ?? null),
+            'trial_end' => self::int($o['trial_end'] ?? null),
         ];
+    }
+
+    /** The one price a pending update moves to; null when it names none or several. */
+    private static function pendingPrice(mixed $update): ?string
+    {
+        $items = is_array($update) && is_array($update['subscription_items'] ?? null) ? array_filter($update['subscription_items'], 'is_array') : [];
+        $prices = array_values(array_unique(array_map(static fn ($i) => self::id($i['price'] ?? null), $items)));
+
+        return count($prices) === 1 ? $prices[0] : null;
     }
 
     /** @return array<string, mixed>|null the phases of a Subscription Schedule; null when it is none */
@@ -253,6 +267,7 @@ final class StripeBillingEvents
         $cancelAt = $sub['cancel_at'] ?? null;
         $cancelAtEnd = $status !== 'canceled' && ($sub['cancel_at_period_end'] || ($cancelAt !== null && $cancelAt <= $end));
         $endedAt = $status === 'canceled' ? ($sub['ended_at'] ?? $sub['canceled_at'] ?? null) : null;
+        $trialEnd = $sub['trial_end'] ?? null;
 
         return new SubscriptionState(
             $sub['id'],
@@ -267,7 +282,25 @@ final class StripeBillingEvents
             $status === 'canceled' ? null : self::pending($sub, $item, $start, $schedule),
             $sub['customer'] ?? null,
             $sub['local_ref'] ?? null,
+            trialEndsAt: is_int($trialEnd) && $trialEnd > 0 ? self::at($trialEnd) : null,
+            pendingUpdate: $status === 'canceled' ? null : self::pendingUpdate($sub),
         );
+    }
+
+    /**
+     * The price change that waits for its update invoice; null without one, and null when its single price or the
+     * invoice cannot be read (e.g. a receipt stored before these fields were kept): the price stays the old one either way.
+     */
+    private static function pendingUpdate(array $sub): ?PendingUpdate
+    {
+        $price = $sub['pending_price'] ?? null;
+        $invoice = $sub['latest_invoice'] ?? null;
+
+        if (($sub['pending_update'] ?? false) !== true || !is_string($price) || !is_string($invoice)) {
+            return null;
+        }
+
+        return new PendingUpdate($price, $invoice);
     }
 
     /** The single item of a subscription; this provider changes only single-price subscriptions. */

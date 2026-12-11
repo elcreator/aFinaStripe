@@ -15,7 +15,8 @@ reach your server. Money is recorded only from verified Stripe webhooks.
   from their webhooks, or held and adopted by the site refund of the same amount, never sent twice.
 - Subscriptions through Stripe Billing for aFina's recurring contract: hosted Checkout, upgrades now
   with an invoiced proration, downgrades that Stripe applies at the period end, cancel and resume,
-  and one aFina payment per paid invoice, so each period can be refunded on its own.
+  and one aFina payment per paid invoice, so each period can be refunded on its own. Trials, upgrades
+  that apply only once paid, and closing an open subscription Checkout early.
 - Recovery after a timed-out create or refund without ever opening a second session or refund.
 - Only opaque references go to Stripe, never the customer's address or the manager's note;
   Stripe's messages are never stored.
@@ -25,7 +26,7 @@ reach your server. Money is recorded only from verified Stripe webhooks.
 
 - PHP 8.3+ with `ext-json`
 - Evolution CMS 3.5.9+
-- aFina (`elcreator/afina`) 0.1.10 or later with its Finance layer, and the CMS scheduler running
+- aFina (`elcreator/afina`) 0.1.15 or later with its Finance layer, and the CMS scheduler running
   every minute (see "Scheduled tasks" in aFina's README)
 - A Stripe account
 - Optional: sCommerce, to offer the methods at checkout
@@ -63,6 +64,14 @@ composer require elcreator/afinastripe
 
 5. Pay a test order with one of Stripe's test cards. Once the webhook arrives, aFina records one
    capture and the order is paid.
+
+## Known limits
+
+- A refund never cancels the subscription. A package that refunds a period and then ends the
+  subscription calls `RecurringPayments::cancel()` itself and follows aFina's pattern for a cancel
+  that fails after a refund (remember it, retry with a new key, alert the operator, never refund
+  again). See [Subscriptions](docs/subscriptions.md#refunds).
+- Only subscriptions with exactly one priced item are changed, and only card payments open them.
 
 ## Documentation
 

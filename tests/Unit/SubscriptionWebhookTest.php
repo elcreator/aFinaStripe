@@ -30,7 +30,7 @@ function stripeStoredState(): ?\Elcreator\aFina\Finance\Data\SubscriptionState
     return \Illuminate\Container\Container::getInstance()->make(SubscriptionStates::class)->find(stripeFinanceConnectionFor('test')->id(), STRIPE_SUB);
 }
 
-it('reports a subscription event as the state Stripe holds when it is read again, trialing as active', function () {
+it('reports a subscription event as the state Stripe holds when it is read again, a trial shown as active', function () {
     [$start, $end] = stripePeriod();
 
     $response = stripeSubDeliver('evt_sub_created', 'customer.subscription.created', stripeSub(['status' => 'trialing', 'trial_end' => $end]), 90);
@@ -48,8 +48,25 @@ it('reports a subscription event as the state Stripe holds when it is read again
             'current_period_end' => stripeIso($end), 'cancel_at_period_end' => false, 'local_ref' => STRIPE_LOCAL, 'revision' => 1,
             // Stripe's clock at the read (the response Date), not the event time.
             'observed_at' => stripeIso(Carbon::now()->getTimestamp()),
+            'trial' => true, 'trial_ends_at' => stripeIso($end),
         ])
-        ->and(stripeStoredState()->customerRef)->toBe('cus_FakeMember42');
+        ->and(stripeStoredState()->customerRef)->toBe('cus_FakeMember42')
+        ->and(DB::table('afina_subscriptions')->value('status'))->toBe('trialing');
+});
+
+it('reports the end of a trial as an ordinary change to active, keeping when the trial ended', function () {
+    [, $end] = stripePeriod();
+    $trialEnd = Carbon::now()->getTimestamp() - 3600;
+
+    stripeSubDeliver('evt_sub_trial', 'customer.subscription.created', stripeSub(['status' => 'trialing', 'trial_end' => $end]), 120);
+    stripeSubDeliver('evt_sub_paid', 'customer.subscription.updated', stripeSub(['status' => 'active', 'trial_end' => $trialEnd]), 30);
+    $changed = array_map(static fn ($e) => $e->payload, stripeBillingEvents(SubscriptionContract::CHANGED));
+
+    expect($changed)->toHaveCount(2)
+        ->and([$changed[0]['status'], $changed[0]['trial']])->toBe(['active', true])
+        ->and($changed[1])->toMatchArray(['status' => 'active', 'trial' => false, 'trial_ends_at' => stripeIso($trialEnd)])
+        ->and(stripeStoredState()->trial())->toBeFalse()
+        ->and(stripeStoredState()->trialEndsAt)->toBe(stripeIso($trialEnd));
 });
 
 it('reports what Stripe holds now for an event that arrives late', function () {
@@ -79,12 +96,26 @@ it('keeps a change answered in the same second when the event from before it arr
         ->and(array_map(static fn ($e) => $e->payload['price_ref'], stripeBillingEvents(SubscriptionContract::CHANGED)))->toBe([STRIPE_PRICE_GOLD]);
 });
 
-it('maps every Stripe status onto the kernel four', function (string $stripe, string $kernel) {
+it('reports a pending update from an event, the invoice expanded or not', function () {
+    $update = ['expires_at' => Carbon::now()->getTimestamp() + 82800, 'subscription_items' => [
+        ['id' => 'si_FakeItem1', 'object' => 'subscription_item', 'quantity' => 1, 'price' => STRIPE_PRICE_GOLD],
+    ]];
+    stripeSubDeliver('evt_sub_pu', 'customer.subscription.updated', stripeSub(['pending_update' => $update,
+        'latest_invoice' => ['id' => 'in_1FakeTopUp', 'object' => 'invoice']], ['price' => STRIPE_PRICE_SILVER]));
+    $changed = stripeBillingEvents(SubscriptionContract::CHANGED);
+
+    expect($changed)->toHaveCount(1)
+        ->and($changed[0]->payload['price_ref'])->toBe(STRIPE_PRICE_SILVER)
+        ->and($changed[0]->payload['pending_update'] ?? null)->toMatchArray(['invoice_id' => 'in_1FakeTopUp', 'price_ref' => STRIPE_PRICE_GOLD])
+        ->and(stripeStoredState()->pendingUpdate?->invoiceRef)->toBe('in_1FakeTopUp');
+});
+
+it('maps every Stripe status onto the kernel five', function (string $stripe, string $kernel) {
     stripeSubDeliver('evt_sub_' . $stripe, 'customer.subscription.updated', stripeSub(['status' => $stripe]));
 
-    expect(stripeStoredState()->status)->toBe($kernel);
+    expect(DB::table('afina_subscriptions')->value('status'))->toBe($kernel);
 })->with([
-    ['active', 'active'], ['trialing', 'active'], ['past_due', 'past_due'], ['unpaid', 'past_due'], ['paused', 'past_due'],
+    ['active', 'active'], ['trialing', 'trialing'], ['past_due', 'past_due'], ['unpaid', 'past_due'], ['paused', 'past_due'],
     ['incomplete', 'incomplete'], ['incomplete_expired', 'canceled'], ['canceled', 'canceled'],
 ]);
 
@@ -424,10 +455,12 @@ it('refunds one paid period through aFina, leaving the other period untouched', 
         ->and($post['metadata']['afina_payment'])->toBe($second->uuid)
         ->and($outcome->refundId)->not->toBeEmpty()
         ->and($refunded)->toHaveCount(1)
-        ->and(json_decode($refunded[0]->payload, true))->toMatchArray(['payment_id' => $second->uuid, 'amount_minor' => 1490])
+        ->and(json_decode($refunded[0]->payload, true))->toMatchArray(['payment_id' => $second->uuid, 'amount_minor' => 1490, 'invoice_ref' => 'in_1FakePeriod2'])
         ->and((int) stripeFinancePayment($second->uuid)->refunded_minor)->toBe(1490)
         ->and((int) stripeInvoicePaymentRow('in_1FakePeriod1')->refunded_minor)->toBe(0)
-        ->and(stripeInvoicePaymentRow('in_1FakePeriod1')->order_local_id)->toBe('901');
+        ->and(stripeInvoicePaymentRow('in_1FakePeriod1')->order_local_id)->toBe('901')
+        // A refund never touches the subscription: ending it is the caller's separate cancel().
+        ->and(array_filter(stripeRequestLines($this->http), static fn ($l) => str_contains($l, '/v1/subscriptions')))->toBe([]);
 });
 
 it('normalizes invoice facts with the PaymentIntent as payment and fact, and failures keyed by invoice and attempt', function () {

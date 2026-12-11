@@ -6,9 +6,26 @@ tags and pull requests.
 
 ## [Unreleased]
 
+### Added
+
+- `ExpiresCheckout`: subscription checkouts carry Stripe's `expires_at`, and `expireCheckout()` closes
+  an open subscription Checkout of this site (confirmed when already expired, `checkout_completed`
+  when the customer finished it, `unsupported_checkout` for any other session).
+- `ChangesPriceWhenPaid`: `changePriceNow(whenPaid: true)` sends the same `pending_if_incomplete`
+  update as before; the state names the new price and the unpaid invoice (`latest_invoice`) as
+  `pendingUpdate` until Stripe applies or drops the update.
+- Refunds that name order lines carry them as Stripe metadata `afina_lines` (or
+  `afina_lines_count`), without changing the amount. A refunded subscription period's
+  `PaymentRefunded` names its invoice (`invoice_ref`).
+- README: Known limits. A refund never cancels the subscription; see the cancel-after-refund pattern
+  in docs/subscriptions.md.
+
 ### Changed
 
-- Requires aFina 0.1.10, which tells the provider which refunds of a payment it has already recorded,
+- Requires aFina 0.1.15 for its recurring contract. A Stripe trial is reported as `trialing` with
+  `trial_end` as `trialEndsAt`, no longer as `active`; aFina shows it as active while
+  `subscriptions.trialing_as_active` is on (the default), so consumers see what they saw before.
+- Requires aFina 0.1.10 (now 0.1.15, above), which tells the provider which refunds of a payment it has already recorded,
   links each Stripe refund to one aFina refund, and reserves pending refunds made outside aFina.
 - `refunds.dashboard = manual`: a site refund adopts the held Dashboard refund of exactly its
   amount, partial or full. If several have that amount, the oldest goes first. A Stripe refund

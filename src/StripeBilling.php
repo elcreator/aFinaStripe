@@ -2,6 +2,7 @@
 
 namespace Elcreator\aFinaStripe;
 
+use Elcreator\aFina\Finance\Data\CheckoutExpiryRequest;
 use Elcreator\aFina\Finance\Data\ExecutionContext;
 use Elcreator\aFina\Finance\Data\OutcomeStatus;
 use Elcreator\aFina\Finance\Data\SubscriptionCheckout;
@@ -12,6 +13,7 @@ use Elcreator\aFina\Finance\Data\SubscriptionState;
 use Elcreator\aFina\Connections\ConnectionInterface;
 use Elcreator\aFina\Finance\FinanceException;
 use Elcreator\aFina\Finance\ProviderException;
+use Stripe\Exception\InvalidRequestException;
 use Stripe\StripeClient;
 use Stripe\StripeObject;
 
@@ -89,10 +91,12 @@ final class StripeBilling
                 return new SubscriptionCheckout(OutcomeStatus::UNKNOWN, errorCode: 'incomplete_response');
             }
 
+            $expires = $session->expires_at ?? null;
+
             return new SubscriptionCheckout(OutcomeStatus::PENDING, $id, (string) $session->url, evidence: [
                 'checkout_session' => $id,
                 'livemode' => (bool) ($session->livemode ?? false),
-            ]);
+            ], expiresAt: is_int($expires) && $expires > 0 ? new \DateTimeImmutable('@' . $expires) : null);
         } catch (\Throwable $e) {
             [$status, $code] = ($this->classify)($e, $secret);
 
@@ -100,6 +104,80 @@ final class StripeBilling
         }
     }
 
+    /**
+     * Closes an open subscription Checkout Session of ours (`POST /v1/checkout/sessions/{id}/expire`). The session is
+     * read first, so one already expired is confirmed and one the customer finished is refused (`checkout_completed`)
+     * without a write; one finished or expired between the read and the write is read again. Nothing is charged.
+     */
+    public function expireCheckout(CheckoutExpiryRequest $request): SubscriptionCheckout
+    {
+        $secret = (string) $request->credentials->get('secret_key');
+        $ref = $request->checkoutRef;
+        $sent = false;
+        $live = $request->connection->environment() === 'live';
+
+        try {
+            $rejection = self::rejection($request->connection, $request->context, $secret)
+                ?? (preg_match('/^cs_(test|live)_[A-Za-z0-9_]{1,180}$/D', $ref) ? null : 'invalid_checkout');
+
+            if ($rejection !== null) {
+                return new SubscriptionCheckout(OutcomeStatus::REJECTED, $ref, errorCode: $rejection);
+            }
+
+            $client = ($this->client)($secret);
+            $answer = self::expiry($client->checkout->sessions->retrieve($ref)->toArray(), $ref, $live);
+
+            if ($answer !== null) {
+                return $answer;
+            }
+
+            $sent = true;
+
+            try {
+                $session = $client->checkout->sessions->expire($ref, [], ['idempotency_key' => StripeProvider::stripeIdempotencyKey($request->idempotencyKey)]);
+            } catch (InvalidRequestException $e) {
+                if ($e->getHttpStatus() !== 400) {
+                    throw $e;
+                }
+
+                // No longer open: Stripe changed nothing, so its status now is the answer.
+                return self::expiry($client->checkout->sessions->retrieve($ref)->toArray(), $ref, $live)
+                    ?? new SubscriptionCheckout(OutcomeStatus::UNKNOWN, $ref, errorCode: 'incomplete_response');
+            }
+
+            return self::expiry($session->toArray(), $ref, $live) ?? new SubscriptionCheckout(OutcomeStatus::UNKNOWN, $ref, errorCode: 'incomplete_response');
+        } catch (\Throwable $e) {
+            [$status, $code] = ($this->classify)($e, $secret);
+
+            // Before the expire is sent nothing changed, so a failed read refuses, as the other calls do.
+            return new SubscriptionCheckout($sent ? $status : OutcomeStatus::REJECTED, $ref, errorCode: $code);
+        }
+    }
+
+    /** The answer a Checkout Session's status gives an expiry; null while it is open. */
+    private static function expiry(array $session, string $ref, bool $live): ?SubscriptionCheckout
+    {
+        if (($session['id'] ?? null) !== $ref) {
+            return new SubscriptionCheckout(OutcomeStatus::UNKNOWN, $ref, errorCode: 'incomplete_response');
+        }
+
+        // Only a subscription checkout this site opened, in this connection's environment: a payment's session is closed by its own flow.
+        if (($session['mode'] ?? null) !== 'subscription' || ($session['livemode'] ?? null) !== $live || !is_string($session['metadata'][StripeBillingEvents::META_LOCAL] ?? null)) {
+            return new SubscriptionCheckout(OutcomeStatus::REJECTED, $ref, errorCode: 'unsupported_checkout');
+        }
+
+        return match ($session['status'] ?? null) {
+            'open' => null,
+            'expired' => new SubscriptionCheckout(OutcomeStatus::CONFIRMED, $ref, evidence: ['checkout_session' => $ref, 'livemode' => (bool) ($session['livemode'] ?? false)]),
+            'complete' => new SubscriptionCheckout(OutcomeStatus::REJECTED, $ref, errorCode: 'checkout_completed'),
+            default => new SubscriptionCheckout(OutcomeStatus::UNKNOWN, $ref, errorCode: 'incomplete_response'),
+        };
+    }
+
+    /**
+     * Also answers ChangesPriceWhenPaid: with `pending_if_incomplete` Stripe moves the price only once the prorated
+     * invoice is paid, and the state names that invoice as its pending update meanwhile.
+     */
     public function changePriceNow(SubscriptionRequest $request): SubscriptionResult
     {
         return $this->mutate($request, true, function (StripeClient $client, array $sub, array $raw) use ($request): void {
