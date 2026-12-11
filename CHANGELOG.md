@@ -8,6 +8,7 @@ tags and pull requests.
 
 ### Changed
 
+- Docs: one configuration reference, `docs/configuration.md`.
 - README starts with a one-sentence pitch.
 
 ### Added

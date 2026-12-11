@@ -75,6 +75,7 @@ composer require elcreator/afinastripe
 
 ## Documentation
 
+- [Configuration reference](docs/configuration.md): every option, where it is set.
 - [Payment methods](docs/payment-methods.md): card and SEPA Direct Debit, currencies, sCommerce
   rows, delayed confirmation.
 - [Webhook events](docs/webhooks.md): the events to subscribe to and what each records.
