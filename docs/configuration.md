@@ -1,0 +1,51 @@
+# Configuration reference
+
+Every option of aFinaStripe in one place. For the options of the aFina kernel (for example the
+operations lease), see [aFina configuration](https://github.com/elcreator/aFina/blob/main/docs/configuration.md).
+
+aFinaStripe has three places for settings: the connection form in the manager, one config file and one environment variable.
+It registers no manager module, EVO system setting, snippet, plugin parameter or permission of its own.
+
+## Connection fields (manager)
+
+Set in the EVO manager: Modules > aFina > Connections > *Add connection* > Stripe. Create one connection per environment.
+Changes apply to the next request; no restart or cache clear is needed. The worker reads the stored
+connection each time it runs an operation.
+
+| Field | Key | Type | Required | Meaning |
+| --- | --- | --- | --- | --- |
+| Secret key | `secret_key` | secret | yes | Restricted or secret Stripe API key (`sk_test_`, `rk_test_`, `sk_live_`, `rk_live_`). Its mode must match the connection's environment. Stored encrypted, never shown again. |
+| Webhook signing secret | `webhook_secret` | secret | yes | Signing secret (`whsec_`) of the webhook endpoint. Stored encrypted, never shown again. |
+| Account ID | `account_id` | string | yes | Stripe account ID (`acct_`). Webhooks from other accounts are refused. |
+| Environment | `environment` | `test` or `live` | yes | Which Stripe mode the connection uses. |
+
+See [Quick start](../README.md#quick-start) for the setup steps and [Webhook events](webhooks.md) for the endpoint.
+
+## Config file
+
+Defaults are in `config/aFinaStripe.php`. A site overrides a key in its own `cms.settings.aFinaStripe` config;
+keys it leaves out keep the package default. The value is read when a payment provider is created, so restart
+the queue worker (and clear the config cache if the site caches config) after a change.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `refunds.dashboard` | string: `webhook` or `manual` | `webhook` | How a refund made in the Stripe Dashboard is handled. `webhook` records it from its webhooks; `manual` holds it for the operator, and a site refund of the same amount adopts it. Any other value acts as `manual`. See [Dashboard refunds](refunds.md#dashboard-refunds). |
+
+## Environment variables
+
+Set in the process environment of the web server and of the queue worker. Restart both after a change.
+
+| Variable | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `AFINA_STRIPE_API_BASE` | URL | unset | Sends Stripe API calls to this base URL (for example stripe-mock). Applies to test keys (`sk_test_`) only, so a live key is never sent anywhere but Stripe. An invalid URL is ignored. See [Testing against stripe-mock](testing.md). |
+
+## Kernel options this package reads
+
+aFinaStripe also reads `cms.settings.aFina.operations.lease_seconds` (default 300) so that its recovery windows follow
+the kernel runner's lease. It is an aFina option: see the
+[aFina configuration](https://github.com/elcreator/aFina/blob/main/docs/configuration.md).
+
+## Precedence
+
+- `refunds.dashboard`: the site's `cms.settings.aFinaStripe` value wins over the package default.
+- `AFINA_STRIPE_API_BASE`: no other source. It is ignored for live keys.

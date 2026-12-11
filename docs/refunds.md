@@ -45,6 +45,8 @@ the captured amount.
 
 ## Dashboard refunds
 
+The handling is set by `refunds.dashboard` (see [Configuration](configuration.md#config-file)).
+
 People with Stripe access who are not site managers (an accountant, say) refund in the Stripe
 Dashboard. Such a refund has no aFina metadata. When its event arrives, the provider finds its
 payment by the PaymentIntent: by the aFina payment id Checkout put on it, or, for a subscription
