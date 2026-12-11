@@ -1,6 +1,6 @@
 {
   "name": "elcreator/afinastripe",
-  "description": "aFinaStripe — Stripe payment provider for the aFina Finance layer on Evolution CMS.",
+  "description": "aFinaStripe helps Evolution CMS shop owners take card and SEPA Direct Debit payments, and refund and subscribe them, without card data touching their server, by opening hosted Stripe Checkout Sessions and recording money only from verified Stripe webhooks through the aFina Finance layer.",
   "type": "evolutioncms-plugin",
   "keywords": ["evo", "evocms", "evolution-cms", "stripe", "payments", "webhooks"],
   "license": "GPL-3.0-or-later",
