@@ -110,3 +110,12 @@ it('is unknown when the expire is not answered', function () {
 
     expect($result->status)->toBe(OutcomeStatus::UNKNOWN)->and($this->http->pending())->toBe(0);
 });
+
+it('refuses a session of the other environment without writing', function () {
+    $this->http->reply(stripeSubSession('open', ['livemode' => true]));
+
+    $result = stripeRecurring()->expireCheckout(stripeBillingContext(), 'cs_test_Sub1', 'reopen:env');
+
+    expect([$result->status, $result->errorCode])->toBe([OutcomeStatus::REJECTED, 'unsupported_checkout'])
+        ->and(stripeRequestLines($this->http))->toBe(['GET /v1/checkout/sessions/cs_test_Sub1']);
+});

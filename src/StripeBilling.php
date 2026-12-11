@@ -114,6 +114,7 @@ final class StripeBilling
         $secret = (string) $request->credentials->get('secret_key');
         $ref = $request->checkoutRef;
         $sent = false;
+        $live = $request->connection->environment() === 'live';
 
         try {
             $rejection = self::rejection($request->connection, $request->context, $secret)
@@ -124,7 +125,7 @@ final class StripeBilling
             }
 
             $client = ($this->client)($secret);
-            $answer = self::expiry($client->checkout->sessions->retrieve($ref)->toArray(), $ref);
+            $answer = self::expiry($client->checkout->sessions->retrieve($ref)->toArray(), $ref, $live);
 
             if ($answer !== null) {
                 return $answer;
@@ -140,11 +141,11 @@ final class StripeBilling
                 }
 
                 // No longer open: Stripe changed nothing, so its status now is the answer.
-                return self::expiry($client->checkout->sessions->retrieve($ref)->toArray(), $ref)
+                return self::expiry($client->checkout->sessions->retrieve($ref)->toArray(), $ref, $live)
                     ?? new SubscriptionCheckout(OutcomeStatus::UNKNOWN, $ref, errorCode: 'incomplete_response');
             }
 
-            return self::expiry($session->toArray(), $ref) ?? new SubscriptionCheckout(OutcomeStatus::UNKNOWN, $ref, errorCode: 'incomplete_response');
+            return self::expiry($session->toArray(), $ref, $live) ?? new SubscriptionCheckout(OutcomeStatus::UNKNOWN, $ref, errorCode: 'incomplete_response');
         } catch (\Throwable $e) {
             [$status, $code] = ($this->classify)($e, $secret);
 
@@ -154,14 +155,14 @@ final class StripeBilling
     }
 
     /** The answer a Checkout Session's status gives an expiry; null while it is open. */
-    private static function expiry(array $session, string $ref): ?SubscriptionCheckout
+    private static function expiry(array $session, string $ref, bool $live): ?SubscriptionCheckout
     {
         if (($session['id'] ?? null) !== $ref) {
             return new SubscriptionCheckout(OutcomeStatus::UNKNOWN, $ref, errorCode: 'incomplete_response');
         }
 
-        // Only a subscription checkout this site opened: a payment's session is closed by its own flow.
-        if (($session['mode'] ?? null) !== 'subscription' || !is_string($session['metadata'][StripeBillingEvents::META_LOCAL] ?? null)) {
+        // Only a subscription checkout this site opened, in this connection's environment: a payment's session is closed by its own flow.
+        if (($session['mode'] ?? null) !== 'subscription' || ($session['livemode'] ?? null) !== $live || !is_string($session['metadata'][StripeBillingEvents::META_LOCAL] ?? null)) {
             return new SubscriptionCheckout(OutcomeStatus::REJECTED, $ref, errorCode: 'unsupported_checkout');
         }
 
