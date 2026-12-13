@@ -11,6 +11,13 @@ use EvolutionCMS\ServiceProvider;
  */
 class aFinaStripeServiceProvider extends ServiceProvider
 {
+    /**
+     * Manager icon: a Tabler name for 3.6 (check the installed blade-tabler-icons has it: `svg()` throws on one it
+     * lacks) and Font Awesome 5 for 3.5. No menu entry uses it yet.
+     */
+    public const MODULE_ICON = 'tabler-brand-stripe';
+    public const MODULE_ICON_FALLBACK = 'fab fa-stripe-s';
+
     public const NAME = 'aFinaStripe';
     public const VERSION = '0.1.0';
 

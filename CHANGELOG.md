@@ -6,6 +6,10 @@ tags and pull requests.
 
 ## [Unreleased]
 
+### Added
+
+- Manager icon constants `MODULE_ICON` (Tabler, for 3.6) and `MODULE_ICON_FALLBACK` (Font Awesome 5, for 3.5).
+
 ### Changed
 
 - Docs: one configuration reference, `docs/configuration.md`.
