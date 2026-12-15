@@ -173,17 +173,21 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     public static function manifestDefinition(): ProviderManifest
     {
         return new ProviderManifest(
+            ...(self::formsSupported() ? ['accountField' => 'account_id'] : []),
             id: self::ID,
             name: 'Stripe',
             sdkVersion: '1.0',
             package: 'elcreator/afinastripe',
             version: aFinaStripeServiceProvider::VERSION,
-            configSchema: [
-                ['key' => 'secret_key', 'type' => 'secret', 'label' => 'aFinaStripe::global.field_secret_key', 'required' => true, 'help' => 'aFinaStripe::global.help_secret_key'],
-                ['key' => 'webhook_secret', 'type' => 'secret', 'label' => 'aFinaStripe::global.field_webhook_secret', 'required' => true, 'help' => 'aFinaStripe::global.help_webhook_secret'],
-                ['key' => 'account_id', 'type' => 'string', 'label' => 'aFinaStripe::global.field_account_id', 'required' => true, 'help' => 'aFinaStripe::global.help_account_id'],
+            configSchema: self::fields([
+                ['key' => 'secret_key', 'type' => 'secret', 'label' => 'aFinaStripe::global.field_secret_key', 'required' => true, 'help' => 'aFinaStripe::global.help_secret_key',
+                    'pattern' => '[sr]k_(test|live)_\S+'],
+                ['key' => 'webhook_secret', 'type' => 'secret', 'label' => 'aFinaStripe::global.field_webhook_secret', 'required' => true, 'help' => 'aFinaStripe::global.help_webhook_secret',
+                    'pattern' => 'whsec_\S+', 'after_create' => true],
+                ['key' => 'account_id', 'type' => 'string', 'label' => 'aFinaStripe::global.field_account_id', 'required' => true, 'help' => 'aFinaStripe::global.help_account_id',
+                    'pattern' => 'acct_[A-Za-z0-9_]+'],
                 ['key' => 'environment', 'type' => 'enum', 'label' => 'aFinaStripe::global.field_environment', 'required' => true, 'options' => ['test', 'live']],
-            ],
+            ]),
             paymentMethods: array_keys(self::METHODS),
             methodCurrencies: self::METHODS,
             // query is a provider method for recovery; no separate capture or cancel.
@@ -198,6 +202,22 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             documentation: ['https://docs.stripe.com/webhooks', 'https://docs.stripe.com/api/idempotent_requests', 'https://docs.stripe.com/payments/sepa-debit', 'https://docs.stripe.com/refunds',
                 'https://docs.stripe.com/billing/subscriptions/webhooks', 'https://docs.stripe.com/billing/subscriptions/subscription-schedules'],
         );
+    }
+
+    /**
+     * Forms of the values, for aFina 0.1.72 and later; an earlier one refuses attributes it does not know.
+     *
+     * @param list<array<string, mixed>> $schema
+     * @return list<array<string, mixed>>
+     */
+    private static function fields(array $schema): array
+    {
+        return self::formsSupported() ? $schema : array_map(static fn (array $f) => array_diff_key($f, ['pattern' => 0, 'after_create' => 0]), $schema);
+    }
+
+    private static function formsSupported(): bool
+    {
+        return property_exists(ProviderManifest::class, 'accountField');
     }
 
     public function manifest(): ProviderManifest

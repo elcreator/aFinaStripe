@@ -48,8 +48,8 @@ composer require elcreator/afinastripe
    for each mode (`sk_test_…`, `sk_live_…`). A restricted key needs write access to Checkout Sessions
    (payments and their recovery) and to Refunds, and read access to PaymentIntents.
 2. In the EVO manager, open Modules > aFina > Connections > *Add connection*, pick Stripe and enter
-   the secret key, the account ID and the environment. Leave *Webhook signing secret* empty for
-   now. Create one connection per environment: `test` with the test key, `live` with the live key.
+   the secret key, the account ID and the environment. *Webhook signing secret* is entered in
+   step 3. Create one connection per environment: `test` with the test key, `live` with the live key.
 3. For each connection, add a webhook endpoint in the same Stripe mode
    `https://<your site>/afina/finance/webhooks/<public id of the connection>` and subscribe it to
    the events in [Webhook events](docs/webhooks.md). Paste its signing secret (`whsec_…`) into the

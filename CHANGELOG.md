@@ -8,6 +8,8 @@ tags and pull requests.
 
 ### Added
 
+- The connection form checks the keys and the account id before anything is stored, takes the account from the account id,
+  and asks for the webhook signing secret once the connection exists (with aFina 0.1.72).
 - Manager icon constants `MODULE_ICON` (Tabler, for 3.6) and `MODULE_ICON_FALLBACK` (Font Awesome 5, for 3.5).
 
 ### Changed
