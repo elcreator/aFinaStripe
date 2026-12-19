@@ -104,7 +104,7 @@ it('records a refund once when the scan and its webhook both report it', functio
     $webhookFirst && stripeLostDeliver($this->pay, $refund);
     $this->http->reply(stripeRefundList([$refund]));
 
-    expect(stripeLostScan())->toBe($webhookFirst ? 0 : 1);
+    expect(stripeLostScan())->toBe($webhookFirst ? 0 : 1)->and($this->http->pending())->toBe(0);
 
     $webhookFirst || stripeLostDeliver($this->pay, $refund);
 
@@ -222,6 +222,7 @@ it('records a lost Dashboard refund of a subscription period on that period\'s o
         ->and($this->http->requests[1]['params']['payment_intent'])->toBe('pi_3FakePeriod1')
         ->and((int) stripeInvoicePaymentRow('in_1FakePeriod1')->refunded_minor)->toBe(1490)
         ->and(json_decode(stripeRefundedEvents()[0]->payload, true)['allocations'][0])->toMatchArray(['order_local_id' => '901'])
+        ->and(json_decode(stripeRefundedEvents()[0]->payload, true)['invoice_ref'])->toBe('in_1FakePeriod1')
         ->and((int) stripeFinancePayment($this->pay)->refunded_minor)->toBe(0);
 });
 
