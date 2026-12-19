@@ -8,12 +8,16 @@ tags and pull requests.
 
 ### Added
 
+- A refund whose webhooks were lost is found: `ReportsRefunds` lists a payment's refunds (`GET /v1/refunds`) when
+  `afina:finance:recover` asks, and gives the facts their webhooks give, so each refund is recorded once. With
+  `refunds.dashboard` = `manual` a Dashboard refund is still recorded only by the site refund that adopts it.
 - The connection form checks the keys and the account id before anything is stored, takes the account from the account id,
   and asks for the webhook signing secret once the connection exists (with aFina 0.1.72).
 - Manager icon constants `MODULE_ICON` (Tabler, for 3.6) and `MODULE_ICON_FALLBACK` (Font Awesome 5, for 3.5).
 
 ### Changed
 
+- Requires aFina 0.1.78, which asks providers for lost refunds.
 - Docs: one configuration reference, `docs/configuration.md`.
 - README starts with a one-sentence pitch.
 

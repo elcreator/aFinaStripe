@@ -119,8 +119,9 @@ and replayed after a switch to `webhook` is recorded.
   example a receipt held in `manual` mode before a switch to `webhook`. Replay it with
   `afina:finance-receipts --replay=<id>`. A dismissed receipt cannot be replayed, and an event that
   never reached the site (refund events not subscribed, or Stripe gave up retrying) has no receipt
-  at all. In those cases, switch to `manual` and refund exactly that amount on the site: the site
-  refund adopts the Dashboard refund.
+  at all: aFina finds those refunds itself while it still asks about the payment (see
+  [Lost refund events](#lost-refund-events)). To settle one sooner or later than that, switch to
+  `manual` and refund exactly that amount on the site: the site refund adopts the Dashboard refund.
 - Switching the mode while refunds are in flight never records a Stripe refund twice. A site
   refund that adopts a Dashboard refund just as another process, still in `webhook` mode, records
   it ends as `refund_recorded_elsewhere` (see above). Its Stripe refund then carries that site
@@ -130,6 +131,33 @@ and replayed after a switch to `webhook` is recorded.
   Dashboard refund reserved as pending before the switch is held when it succeeds, and its
   reservation stays until the receipt is replayed in `webhook` mode. After 30 days aFina shows it
   to the operator as `provider_pending_expired`.
+
+## Lost refund events
+
+When Stripe's refund events never reach the site, `afina:finance:recover` still finds the refund. It
+asks about each captured payment that is not fully refunded, first 24 hours after the capture and
+then at growing pauses of at most 3 days, for 30 days after the last capture (aFina's
+[refund reconciliation settings](https://github.com/elcreator/aFina/blob/main/docs/finance.md#refund-reconciliation)).
+One-time payments and subscription periods are asked about the same way.
+
+- The provider lists the refunds of the payment's PaymentIntent (`GET /v1/refunds?payment_intent=…`,
+  100 per page, up to 10 pages). It only reads and never sends or changes a refund.
+- Each refund gives what its webhook gives, under the same refund id, so a refund reported both ways
+  is recorded once. Only `succeeded` records money. A `pending` or `requires_action` Dashboard refund
+  reserves its amount, and `failed` or `canceled` releases it. A refund of aFina is linked by its
+  metadata to the refund it belongs to and is never taken for a Dashboard refund.
+- The refund's time is the one Stripe created it at, as a Refund object names no time of success.
+- In `manual` mode a Dashboard refund found this way is not recorded and aFina shows no notice of it, as
+  there is no receipt to hold. The site refund of that amount still adopts it.
+- Nothing is recorded, and aFina asks again later, when the list cannot be read in full, when the key or
+  the account is not the payment's, or when Stripe does not know the PaymentIntent
+  (`resource_missing`). A timeout, a rate limit, a Stripe 5xx or a refused key also logs a warning.
+- A refund aFina cannot record safely (another currency, or more than was captured) is logged as a
+  warning and does not stop the others.
+
+Unverified: this lookup has been tested only against synthetic answers shaped after Stripe's
+documentation, not against Stripe, including the `resource_missing` answer for a PaymentIntent of
+another account.
 
 For refunds to settle, subscribe the endpoint to `refund.created`, `refund.updated` and
 `refund.failed`. The restricted key needs write access to Refunds and read access to

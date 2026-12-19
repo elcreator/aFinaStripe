@@ -13,6 +13,7 @@ the [aFina](https://github.com/elcreator/aFina) Finance layer.
   webhooks arrive.
 - Full and partial refunds from aFina, including refunds made in the Stripe Dashboard: recorded
   from their webhooks, or held and adopted by the site refund of the same amount, never sent twice.
+  A refund whose webhooks were lost is found by asking Stripe.
 - Subscriptions through Stripe Billing for aFina's recurring contract: hosted Checkout, upgrades now
   with an invoiced proration, downgrades that Stripe applies at the period end, cancel and resume,
   and one aFina payment per paid invoice, so each period can be refunded on its own. Trials, upgrades
@@ -26,7 +27,7 @@ the [aFina](https://github.com/elcreator/aFina) Finance layer.
 
 - PHP 8.3+ with `ext-json`
 - Evolution CMS 3.5.9+
-- aFina (`elcreator/afina`) 0.1.15 or later with its Finance layer, and the CMS scheduler running
+- aFina (`elcreator/afina`) 0.1.78 or later with its Finance layer, and the CMS scheduler running
   every minute (see aFina's "Scheduled tasks" in its operations docs)
 - A Stripe account
 - Optional: sCommerce, to offer the methods at checkout

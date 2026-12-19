@@ -21,7 +21,8 @@ Subscribe the endpoint to these events:
 
 All capture paths share one identity, the PaymentIntent id. Repeated, re-sent or out-of-order
 events therefore produce exactly one capture. Every refund path shares the refund id (`re_…`),
-so the refund answer, a lookup and each of its events produce exactly one refund. Disputes and
+so the refund answer, a lookup (also the one for [lost refund events](refunds.md#lost-refund-events)) and
+each of its events produce exactly one refund. Disputes and
 other events record no money.
 
 Failures are facts for aFina Finance, which fails only a `pending` payment, once, and publishes
