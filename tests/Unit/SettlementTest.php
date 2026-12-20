@@ -53,6 +53,20 @@ it('reconciles 120.00 less a fee of 3.78 to 116.22', function () {
         ->and($entry->payout)->toBeInstanceOf(Unavailable::class);
 });
 
+it('counts the fee of a refund, kept or given back', function () {
+    $this->stripe->txn('txn_1', 'refund', -12000, '2027-01-05', ['fee' => -378, 'source' => 're_1'])->txn('txn_2', 'refund', -1000, '2027-01-05', ['fee' => 25, 'source' => 're_2'])
+        ->summary('2027-01-05', '200.00', '73.53');
+
+    $line = stripeSettle('2027-01-05', '2027-01-06')->line('EUR');
+
+    expect($line->state)->toBe('balanced')
+        ->and($line->fees->toDecimalString())->toBe('-3.53')
+        ->and($line->totals['refund']->toDecimalString())->toBe('-130.00')
+        ->and(stripeSettlementEntry('txn_1')->fees[0]->direction)->toBe('returned')
+        ->and(stripeSettlementEntry('txn_1')->movement()->toDecimalString())->toBe('-116.22')
+        ->and(stripeSettlementEntry('txn_2')->fees[0]->direction)->toBe('charged');
+});
+
 it('shows a cent nobody explains', function () {
     $this->stripe->txn('txn_1', 'charge', 12000, '2027-01-05', ['fee' => 378])->summary('2027-01-05', '0.00', '116.21');
 
@@ -372,6 +386,9 @@ it('records no payment, refund or event, and no text of a customer', function ()
     $this->stripe->txn('txn_1', 'charge', 10000, '2027-01-05', ['source' => 'ch_1'])->payout('po_1', 10000, '2027-01-05', '2027-01-05', ['txn_1'])->summary('2027-01-05', '0.00', '0.00');
 
     expect(stripeSettle('2027-01-05', '2027-01-06')->line('EUR')->state)->toBe('balanced')
+        // The charge came twice in one reading, in the list of the day and in the one of its payout: counted once.
+        ->and(stripeSettlementRecord('txn_1')->revision)->toBe(2)
+        ->and(DB::table(SettlementQueries::ENTRIES)->count())->toBe(2)
         ->and(DB::table('afina_events')->count())->toBe(0)
         ->and(DB::table('afina_payments')->count())->toBe(0)
         ->and(json_encode(DB::table(SettlementQueries::REVISIONS)->get()))->not->toContain(STRIPE_FIN_PII_NAME);

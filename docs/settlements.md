@@ -72,8 +72,10 @@ php artisan afina:stripe:settlements --from=2027-01-01 --to=2027-01-31 --again
   when it is made, so they are posted on these days. An automatic payout on its way is not listed yet.
 - **What a payout carried** is known for automatic payouts, once Stripe has finished listing it. For manual payouts Stripe
   [cannot tell](https://docs.stripe.com/payouts/reconciliation).
-- **Reserves** stay within the one balance per currency, because Stripe's report counts available, pending and reserved
-  funds together. The debit and the matching credit of the reserve cancel out there.
+- **Reserves** stay within the one balance per currency, because Stripe's
+  [report](https://docs.stripe.com/reports/balance#report-sections) counts available, pending and reserved funds together.
+  The debit and the matching credit of the reserve cancel out there. This was read in the documentation and not seen on an
+  account with a reserve; if it is different, the reserve shows as a difference.
 - **Reversals** name what they take back when Stripe lists exactly one such movement for the same object.
 - Stripe's ids are kept as references. Descriptions, names and addresses are not stored.
 
