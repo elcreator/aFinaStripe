@@ -8,6 +8,10 @@ tags and pull requests.
 
 ### Added
 
+- Settlements (`settlements.enabled`, off by default): `afina:stripe:settlements` reads the balance transactions, payouts
+  and balance summaries of a Stripe account day by day, and aFina reconciles them per currency. It needs an aFina with
+  settlements and a key with the permissions `balance_read`, `payout_read` and `report_runs_and_report_types_read`.
+  Without them nothing changes. See [docs/settlements.md](docs/settlements.md).
 - A refund whose webhooks were lost is found: `ReportsRefunds` lists a payment's refunds (`GET /v1/refunds`) when
   `afina:finance:recover` asks, and gives the facts their webhooks give, so each refund is recorded once. With
   `refunds.dashboard` = `manual` a Dashboard refund is still recorded only by the site refund that adopts it.

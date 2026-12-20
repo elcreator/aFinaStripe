@@ -3,7 +3,7 @@
 Every option of aFinaStripe in one place. For the options of the aFina kernel (for example the
 operations lease), see [aFina configuration](https://github.com/elcreator/aFina/blob/main/docs/configuration.md).
 
-aFinaStripe has three places for settings: the connection form in the manager, one config file and one environment variable.
+aFinaStripe has three places for settings: the connection form in the manager, one config file and the environment variables below.
 It registers no manager module, EVO system setting, snippet, plugin parameter or permission of its own.
 
 ## Connection fields (manager)
@@ -31,6 +31,7 @@ the queue worker (and clear the config cache if the site caches config) after a 
 | --- | --- | --- | --- |
 | `enabled` | bool | `true` (env `AFINASTRIPE_ENABLED`) | `false` turns the package off: no payment provider is registered, so Stripe webhooks are rejected and no payment is created. Migrations, config and lang stay. See [Turning the package off](../README.md#turning-the-package-off). |
 | `refunds.dashboard` | string: `webhook` or `manual` | `webhook` | How a refund made in the Stripe Dashboard is handled. `webhook` records it from its webhooks; `manual` holds it for the operator, and a site refund of the same amount adopts it. Any other value acts as `manual`. See [Dashboard refunds](refunds.md#dashboard-refunds). |
+| `settlements.enabled` | bool | `false` (env `AFINASTRIPE_SETTLEMENTS`) | `true` reads what moved the Stripe balance once a day, for aFina's reconciliation. The Stripe key needs more permissions for it. See [Settlements](settlements.md). |
 
 ## Environment variables
 
@@ -39,6 +40,7 @@ Set in the process environment of the web server and of the queue worker. Restar
 | Variable | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `AFINASTRIPE_ENABLED` | bool | `true` | Sets `enabled`. `false` turns the package off, for example on a staging copy of a live site. |
+| `AFINASTRIPE_SETTLEMENTS` | bool | `false` | Sets `settlements.enabled`. |
 | `AFINA_STRIPE_API_BASE` | URL | unset | Sends Stripe API calls to this base URL (for example stripe-mock). Applies to test keys (`sk_test_`) only, so a live key is never sent anywhere but Stripe. An invalid URL is ignored. See [Testing against stripe-mock](testing.md). |
 
 ## Kernel options this package reads

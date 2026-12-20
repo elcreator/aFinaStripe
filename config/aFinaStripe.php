@@ -24,4 +24,13 @@ return [
          */
         'dashboard' => 'webhook',
     ],
+
+    'settlements' => [
+        /*
+         * Reads what moved the Stripe balance (charges, fees, refunds, disputes, reserves, payouts) once a day, so that
+         * aFina can reconcile it. Off by default: a restricted key needs the permissions `balance_read`, `payout_read` and
+         * `report_runs_and_report_types_read` for it, which payments do not. See docs/settlements.md.
+         */
+        'enabled' => (bool) env('AFINASTRIPE_SETTLEMENTS', false),
+    ],
 ];
