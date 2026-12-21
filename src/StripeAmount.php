@@ -48,4 +48,16 @@ final class StripeAmount
 
         return new Money($amount, $currency);
     }
+
+    /** An amount of Stripe's balance, negative when money left it; null when not exact. */
+    public static function signed(int $amount, string $currency): ?Money
+    {
+        $money = $amount === 0 ? null : self::fromStripe(abs($amount), $currency);
+
+        return match (true) {
+            $amount === 0 => CurrencyTable::exponent(strtoupper($currency)) === null ? null : new Money(0, strtoupper($currency)),
+            $money === null => null,
+            default => new Money($amount < 0 ? -$money->amount_minor : $money->amount_minor, $money->currency),
+        };
+    }
 }

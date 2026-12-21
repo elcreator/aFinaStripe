@@ -1500,8 +1500,14 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
     private function client(string $secret): StripeClient
     {
-        if ($this->http !== null) {
-            ApiRequestor::setHttpClient($this->http);
+        return self::clientFor($secret, $this->http);
+    }
+
+    /** @internal a client with the pinned API version; $http is the test seam */
+    public static function clientFor(string $secret, ?ClientInterface $http = null): StripeClient
+    {
+        if ($http !== null) {
+            ApiRequestor::setHttpClient($http);
         }
 
         $config = [

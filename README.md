@@ -19,6 +19,8 @@ the [aFina](https://github.com/elcreator/aFina) Finance layer.
   and one aFina payment per paid invoice, so each period can be refunded on its own. Trials, upgrades
   that apply only once paid, and closing an open subscription Checkout early.
 - Recovery after a timed-out create or refund without ever opening a second session or refund.
+- Optional [settlements](docs/settlements.md): what moved the Stripe balance (charges, fees, refunds, disputes, reserves,
+  payouts), so that aFina can reconcile it to the cent. Off by default, since it needs more permissions.
 - Only opaque references go to Stripe, never the customer's address or the manager's note;
   Stripe's messages are never stored.
 - Testable against stripe-mock with `sk_test_` keys.
@@ -47,7 +49,8 @@ composer require elcreator/afinastripe
 
 1. In the Stripe Dashboard, take your account ID (`acct_…`) and a secret or restricted API key
    for each mode (`sk_test_…`, `sk_live_…`). A restricted key needs write access to Checkout Sessions
-   (payments and their recovery) and to Refunds, and read access to PaymentIntents.
+   (payments and their recovery) and to Refunds, and read access to PaymentIntents. Settlements, which are off by
+   default, need [three more](docs/settlements.md#turning-it-on).
 2. In the EVO manager, open Modules > aFina > Connections > *Add connection*, pick Stripe and enter
    the secret key, the account ID and the environment. *Webhook signing secret* is entered in
    step 3. Create one connection per environment: `test` with the test key, `live` with the live key.
@@ -95,6 +98,7 @@ listeners of its own, so aFina's erasure and export still cover everything it st
 - [Webhook events](docs/webhooks.md): the events to subscribe to and what each records.
 - [Refunds](docs/refunds.md): full and partial refunds, pending refunds, recovery, Dashboard refunds.
 - [Subscriptions](docs/subscriptions.md): Stripe Billing calls, prices, webhooks and refunds of one period.
+- [Settlements](docs/settlements.md): balance, fees and payouts for aFina's reconciliation; permissions and limits.
 - [A create that timed out](docs/recovery.md): how a lost Checkout Session is found again.
 - [Testing against stripe-mock](docs/testing.md): running the suite without Stripe.
 - [Videos](docs/videos.md): checkout and payments on a real shop.
