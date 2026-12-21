@@ -44,7 +44,8 @@ php artisan afina:stripe:settlements --from=2027-01-01 --to=2027-01-31 --again
 
 - Each UTC day is a statement of its own. Stripe has a day complete by noon of the next one.
 - A day is read again until three days after its end, since Stripe may still be listing what a payout carried. Then it is
-  done and skipped, unless you say `--again`.
+  done and skipped, unless you say `--again`. A day with an automatic payout that Stripe still reports as being reconciled
+  is not done, however late: it is read again until Stripe has finished listing what the payout carried.
 - A run that was stopped goes on with the first day that is not done. What it read stays, and reading it again counts
   nothing twice. Within a day it begins at the start of that day.
 - A day older than the window is not read by itself. If the site was off for longer, give `--from`.

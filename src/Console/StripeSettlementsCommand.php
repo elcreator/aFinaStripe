@@ -6,9 +6,11 @@ use Carbon\Carbon;
 use Elcreator\aFina\Connections\Connection;
 use Elcreator\aFina\Connections\ConnectionRepository;
 use Elcreator\aFina\Events\Timestamp;
+use Elcreator\aFina\Settlement\SettlementEntry;
 use Elcreator\aFina\Settlement\SettlementException;
 use Elcreator\aFina\Settlement\SettlementImporter;
 use Elcreator\aFina\Settlement\SettlementQueries;
+use Elcreator\aFina\Settlement\SettlementRecord;
 use Elcreator\aFina\Settlement\SettlementRequest;
 use Elcreator\aFina\Settlement\SettlementScope;
 use Elcreator\aFina\Settlement\SettlementStatement;
@@ -32,7 +34,7 @@ class StripeSettlementsCommand extends Command
     /** Days back without --from: more than a run a day needs, for days it was missed. */
     private const WINDOW = 7;
 
-    /** A day is read again until this many days after its end, when what its payouts carried is settled. */
+    /** A day is read again until this many days after its end, and after that while a payout of it is still being reconciled. */
     private const RECHECK = 3;
 
     protected $signature = self::NAME . ' {connection? : Id of a Stripe connection; every active live one without it}
@@ -99,7 +101,7 @@ class StripeSettlementsCommand extends Command
                 $request = new SettlementRequest($scope, $day, $day->modify('+1 day'));
                 $statement = $queries->statement($request);
 
-                if (!$this->option('again') && $statement !== null && self::done($statement, $day)) {
+                if (!$this->option('again') && $statement !== null && self::done($queries, $request, $statement, $day)) {
                     continue;
                 }
 
@@ -121,9 +123,22 @@ class StripeSettlementsCommand extends Command
         }
     }
 
-    private static function done(SettlementStatement $statement, \DateTimeImmutable $day): bool
+    private static function done(SettlementQueries $queries, SettlementRequest $request, SettlementStatement $statement, \DateTimeImmutable $day): bool
     {
-        return $statement->complete && $statement->problem === null && $statement->asOf >= Timestamp::format($day->modify('+' . (1 + self::RECHECK) . ' days'));
+        if (!$statement->complete || $statement->problem !== null || $statement->asOf < Timestamp::format($day->modify('+' . (1 + self::RECHECK) . ' days'))) {
+            return false;
+        }
+
+        // A payout Stripe still reconciles has no members yet, however late: the day is read until Stripe is through with it.
+        for ($page = 1; $records = $queries->movements($request, $page); $page++) {
+            foreach ($records as $record) {
+                if ($record->entry->kind === SettlementEntry::PAYOUT && $record->entry->itemized === null && $record->origin !== SettlementRecord::WITHDRAWN) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private function tell(Connection $connection, \DateTimeImmutable $day, SettlementStatement $statement): void

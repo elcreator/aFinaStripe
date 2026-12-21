@@ -427,6 +427,28 @@ it('reads day by day, skips the days that are done and goes on where it stopped'
         ->and(substr_count(stripeSettleCommand(['--from' => '2027-01-05', '--to' => '2027-01-05', '--again' => true])[1], 'EUR balanced'))->toBe(1);
 });
 
+it('reads a day again after the recheck window while Stripe still reconciles one of its payouts', function () {
+    $this->stripe->availableFrom = '2027-01-03 10:00';
+    $this->stripe->txn('txn_1', 'charge', 10000, '2027-01-05')->payout('po_1', 10000, '2027-01-06', '2027-01-06', [], ['reconciliation_status' => 'in_progress'])
+        ->summary('2027-01-06', '100.00', '0.00');
+
+    Carbon::setTestNow('2027-02-09 13:00:00');
+    stripeSettleCommand(['--from' => '2027-01-06', '--to' => '2027-01-06']);
+    expect(stripeSettlementEntry('txn_po_1')->itemized)->toBeNull();
+
+    $asked = count($this->stripe->requests);
+    stripeSettleCommand(['--from' => '2027-01-06', '--to' => '2027-01-06']);
+    expect(count($this->stripe->requests))->toBeGreaterThan($asked + 1);
+
+    $this->stripe->payouts['po_1'] = ['reconciliation_status' => 'completed', 'members' => ['txn_1']] + $this->stripe->payouts['po_1'];
+    stripeSettleCommand(['--from' => '2027-01-06', '--to' => '2027-01-06']);
+    expect(stripeSettlementEntry('txn_po_1')->itemized)->toBeTrue();
+
+    $asked = count($this->stripe->requests);
+    stripeSettleCommand(['--from' => '2027-01-06', '--to' => '2027-01-06']);
+    expect(count($this->stripe->requests))->toBe($asked + 1);
+});
+
 it('refuses days that are none and connections it does not have', function () {
     expect(stripeSettleCommand(['--from' => '2027-02-30'])[0])->toBe(1)
         ->and(stripeSettleCommand(['connection' => 'nobody'])[1])->toContain('No Stripe connection')
