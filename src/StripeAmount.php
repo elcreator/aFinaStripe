@@ -49,6 +49,15 @@ final class StripeAmount
         return new Money($amount, $currency);
     }
 
+    /** With how many decimals Stripe counts a currency; null for an unknown one. */
+    public static function exponent(string $currency): ?int
+    {
+        $currency = strtoupper($currency);
+        $exponent = CurrencyTable::exponent($currency);
+
+        return $exponent === 0 && in_array($currency, self::STRIPE_TWO_DECIMAL, true) ? 2 : $exponent;
+    }
+
     /** An amount of Stripe's balance, negative when money left it; null when not exact. */
     public static function signed(int $amount, string $currency): ?Money
     {

@@ -244,6 +244,19 @@ it('names the permission a key lacks, and neither the key nor the text of Stripe
     $this->stripe->forbidden = [$path];
     $caught = null;
 
+    if (StripeSettlementSource::resumable()) {
+        $statement = stripeSettle('2027-01-05', '2027-01-06');
+        $problem = $this->app->make(StripeSettlementSource::class)->problems();
+
+        expect($statement->reason)->toBe('permission_missing')
+            // aFina masks 32 word characters in a row.
+            ->and(str_replace(' (read)', '_read', $statement->note))->toBe("The Stripe key of this connection lacks the permission {$permission}.")
+            ->and($problem)->toHaveCount(1)
+            ->and($problem[0])->toContain("lacks the permission {$permission}.")->toContain('Payments and refunds work without them.')->not->toContain('fake');
+
+        return;
+    }
+
     try {
         stripeSettle('2027-01-05', '2027-01-06');
     } catch (SettlementException $e) {
@@ -256,7 +269,11 @@ it('names the permission a key lacks, and neither the key nor the text of Stripe
     ['/v1/balance_transactions', 'balance_read'], ['/v1/payouts', 'payout_read'], ['/v1/reporting', 'report_runs_and_report_types_read'], ['/v1/files', 'file_read'],
 ]);
 
-it('reads on after a movement it cannot read and calls the period partial', function () {
+it('reads on after a movement it cannot read and calls the period partial, with an aFina that keeps no reason', function () {
+    if (StripeSettlementSource::resumable()) {
+        $this->markTestSkipped('This aFina reads an incomplete page again: see SettlementResumeTest.');
+    }
+
     $this->stripe->txn('txn_1', 'charge', 1000, '2027-01-05')->txn('txn_bad', 'charge', 1000, '2027-01-05', ['amount' => null])->txn('txn_3', 'charge', 2000, '2027-01-05')->summary('2027-01-05', '0.00', '40.00');
 
     $statement = stripeSettle('2027-01-05', '2027-01-06');
@@ -332,7 +349,8 @@ it('maps what Stripe names and leaves the rest to the accountant', function (str
     expect(StripeMovement::kind(['type' => $type, 'reporting_category' => $category, 'amount' => $amount]))->toBe($kind);
 })->with([
     ['payment', 'charge', 100, 'charge'], ['payment_refund', 'refund', -100, 'refund'], ['adjustment', 'dispute', -100, 'dispute'], ['adjustment', 'refund_failure', 100, 'refund_reversal'],
-    ['payment_failure_refund', 'charge_failure', -100, 'adjustment'], ['refund', 'partial_capture_reversal', -100, 'adjustment'], ['adjustment', 'other_adjustment', 100, 'adjustment'],
+    ['payment_failure_refund', 'charge_failure', -100, defined(SettlementEntry::class . '::CHARGE_FAILURE') ? 'charge_failure' : 'adjustment'],
+    ['payment_failure_refund', 'charge_failure', 100, defined(SettlementEntry::class . '::CHARGE_FAILURE') ? 'other' : 'adjustment'], ['refund', 'partial_capture_reversal', -100, 'adjustment'], ['adjustment', 'other_adjustment', 100, 'adjustment'],
     ['payout_cancel', 'payout_reversal', 100, 'payout_reversal'], ['stripe_fee', 'fee', -100, 'fee'], ['tax_fee', 'tax', -100, 'fee'], ['topup', 'topup', 100, 'topup'],
     ['reserve_transaction', 'connect_reserved_funds', -100, 'reserve_hold'], ['reserve_transaction', 'connect_reserved_funds', 100, 'reserve_release'],
     ['transfer', 'transfer', -100, 'other'], ['something_new', 'something_new', 5, 'other'], ['charge', 'charge', -100, 'other'],

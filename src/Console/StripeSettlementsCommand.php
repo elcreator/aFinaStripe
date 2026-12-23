@@ -40,7 +40,7 @@ class StripeSettlementsCommand extends Command
     protected $signature = self::NAME . ' {connection? : Id of a Stripe connection; every active live one without it}
         {--from= : First UTC day, such as 2027-01-01; seven days back without it}
         {--to= : Last UTC day; the last one Stripe has without it}
-        {--again : Read days again that are done}';
+        {--again : Read days again that are done, each from its start}';
 
     protected $description = 'Read what moved the Stripe balance, day by day, for aFina\'s settlement reconciliation.';
 
@@ -87,8 +87,17 @@ class StripeSettlementsCommand extends Command
         $source = $app->make(StripeSettlementSource::class);
         $scope = new SettlementScope(StripeProvider::ID, $connection->environment(), $connection->id(), $connection->accountKey());
 
+        $refused = null;
+
         try {
-            $reported = $source->reported($scope);
+            try {
+                $reported = $source->reported($scope);
+            } catch (SettlementException $e) {
+                // The first day is read nevertheless, so that aFina's review names the permission too.
+                $refused = $e->getCode() === StripeSettlementSource::REFUSED && StripeSettlementSource::resumable() ? $e : throw $e;
+                $reported = null;
+            }
+
             $end = ($reported['to'] ?? Carbon::now('UTC')->toDateTimeImmutable())->setTime(0, 0);
             $end = $to === null ? $end : min($end, $to->modify('+1 day'));
             $day = $from ?? $end->modify('-' . self::WINDOW . ' days');
@@ -105,8 +114,14 @@ class StripeSettlementsCommand extends Command
                     continue;
                 }
 
-                $statement = $app->make(SettlementImporter::class)->import($scope, $request->from, $request->to);
+                $statement = $app->make(SettlementImporter::class)->import($scope, $request->from, $request->to,
+                    ...(StripeSettlementSource::resumable() ? ['resume' => !$this->option('again')] : []));
                 $this->tell($connection, $day, $statement);
+
+                if ($statement->problem !== null && ($statement->reason ?? null) === 'permission_missing') {
+                    // It is missing for every other day as well.
+                    throw new SettlementException($source->problems()[0] ?? (string) $statement->note);
+                }
 
                 // Unreadable movements are the same tomorrow: they are in the reviews, and later days are read nevertheless.
                 foreach ($source->problems() as $problem) {
@@ -114,9 +129,11 @@ class StripeSettlementsCommand extends Command
                 }
             }
 
-            return true;
+            unset($request);
+
+            return $refused === null ? true : throw $refused;
         } catch (SettlementException $e) {
-            // What was read stays, and the next run goes on with this day.
+            // What was read stays, and the next run goes on where this day stopped.
             $this->error("[{$this->getName()}] {$connection->id()}" . (isset($request) ? " {$day->format('Y-m-d')}" : '') . ": {$e->getMessage()}");
 
             return false;

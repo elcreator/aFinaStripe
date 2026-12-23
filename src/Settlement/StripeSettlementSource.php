@@ -5,6 +5,7 @@ namespace Elcreator\aFinaStripe\Settlement;
 use Carbon\Carbon;
 use Elcreator\aFina\Connections\ConnectionRepository;
 use Elcreator\aFina\Events\Timestamp;
+use Elcreator\aFina\Fx\ExchangeRate;
 use Elcreator\aFina\Settlement\SettlementEntry;
 use Elcreator\aFina\Settlement\SettlementException;
 use Elcreator\aFina\Settlement\SettlementPage;
@@ -15,6 +16,7 @@ use Elcreator\aFinaStripe\StripeBilling;
 use Elcreator\aFinaStripe\StripeProvider;
 use Stripe\Exception\ApiErrorException;
 use Stripe\Exception\AuthenticationException;
+use Stripe\Exception\InvalidRequestException;
 use Stripe\Exception\PermissionException;
 use Stripe\HttpClient\ClientInterface;
 use Stripe\StripeClient;
@@ -29,6 +31,9 @@ use Stripe\StripeObject;
  * 3. `payouts`: each payout with the movements it carried, which Stripe tells for automatic payouts only.
  * 4. `balances` and `report`: opening and closing balances from Stripe's balance summary report. They are never
  *    calculated here.
+ *
+ * A page that lacks something says why, and aFina asks it again with the same cursor when the reading is resumed. So
+ * every step has to be one that can be asked again days later.
  *
  * It moves no money. The only POST asks Stripe to prepare the report.
  */
@@ -48,8 +53,17 @@ final class StripeSettlementSource implements SettlementSource
     /** A run of the same period this young is used again, such as one an interrupted reading asked for. */
     private const REUSE_SECONDS = 43200;
 
+    /** A run that gave no report is replaced by a new one this long after it was asked for, so by a later reading only. */
+    private const REPLACE_SECONDS = 900;
+
+    /** Code of the SettlementException that tells that the key lacks a permission. */
+    public const REFUSED = 403;
+
     /** @var list<string> why the last reading is partial, for the operator; ids only */
     private array $problems = [];
+
+    /** @var array{0: string, 1: string}|null reason and note of the page being read, once something of it is missing */
+    private ?array $missing = null;
 
     private \Closure $sleep;
 
@@ -69,6 +83,12 @@ final class StripeSettlementSource implements SettlementSource
         return StripeProvider::ID;
     }
 
+    /** Whether this aFina takes the reason of an incomplete page, resumes readings and keeps a rate alone (0.1.85). */
+    public static function resumable(): bool
+    {
+        return defined(SettlementPage::class . '::REASONS');
+    }
+
     /** @return list<string> */
     public function problems(): array
     {
@@ -80,39 +100,64 @@ final class StripeSettlementSource implements SettlementSource
     {
         $cursor = $request->cursor + ['step' => 'movements', 'after' => null, 'payouts' => [], 'cut' => false];
 
-        if ($request->cursor === []) {
+        $this->missing = null;
+
+        // A resumable reading ends with its first incomplete page, and a resumed one does not begin with [].
+        if ($request->cursor === [] || self::resumable()) {
             $this->problems = [];
         }
 
         $secret = $this->secret($request->scope);
         $client = StripeProvider::clientFor($secret, $this->http);
 
-        return match ($cursor['step']) {
-            'movements' => $this->created($client, $request, $cursor),
-            'arrivals' => $this->arrivals($client, $request, $cursor),
-            'payouts' => $this->payout($client, $request, $cursor),
-            'balances' => $this->report($client, $request, $cursor),
-            'report' => $this->balances($client, $secret, $request, $cursor),
-            default => throw new SettlementException('The settlement cursor names no step.'),
-        };
+        if ($cursor['cut'] && self::resumable()) {
+            // Stored before pages said themselves that they are incomplete: which one lacks something is not known any more.
+            return $this->page([], Carbon::now(), ['step' => 'movements', 'after' => null, 'payouts' => [], 'cut' => false, 'restarted' => true]);
+        }
+
+        try {
+            return match ($cursor['step']) {
+                'movements' => $this->created($client, $request, $cursor),
+                'arrivals' => $this->arrivals($client, $request, $cursor),
+                'payouts' => $this->payout($client, $request, $cursor),
+                'balances' => $this->report($client, $request, $cursor),
+                'report' => $this->balances($client, $secret, $request, $cursor),
+                default => throw new SettlementException('The settlement cursor names no step.'),
+            };
+        } catch (PermissionMissing $e) {
+            if (!self::resumable()) {
+                throw self::refused($e);
+            }
+
+            $this->missing = null;
+
+            return $this->unfinished($cursor, SettlementPage::PERMISSION_MISSING, $e->note(), self::refused($e)->getMessage());
+        }
     }
 
     /**
      * Which time Stripe's balance report covers now; null for a test connection, since Stripe reports on live data only.
      *
      * @return array{from: \DateTimeImmutable, to: \DateTimeImmutable}|null
+     * @throws SettlementException with the code REFUSED when the key lacks the permission
      */
     public function reported(SettlementScope $scope): ?array
     {
         $client = StripeProvider::clientFor($this->secret($scope), $this->http);
 
-        return $scope->environment === 'live' ? $this->available($client) : null;
+        try {
+            return $scope->environment === 'live' ? $this->available($client) : null;
+        } catch (PermissionMissing $e) {
+            throw self::refused($e);
+        }
     }
 
     /** @param array<string, mixed> $cursor */
     private function created(StripeClient $client, SettlementRequest $request, array $cursor): SettlementPage
     {
-        [$rows, $after, $asOf] = $this->list('balance_read', $cursor['after'], fn (array $page) => $client->balanceTransactions->all($page + ['created' => self::interval($request)]));
+        $list = static fn (array $page) => $client->balanceTransactions->all($page + ['created' => self::interval($request)]);
+        [$rows, $after, $asOf] = $this->list('balance_read', $cursor['after'], $list);
+        $rates = $this->rates($rows, $cursor['after'], $list);
         $entries = [];
 
         foreach ($rows as $row) {
@@ -123,7 +168,7 @@ final class StripeSettlementSource implements SettlementSource
                 continue;
             }
 
-            $entries[] = $this->read($row, $cursor, fn (): array => ['reverses' => $this->reversed($client, $row)]);
+            $entries[] = $this->read($row, $cursor, fn (): array => ['reverses' => $this->reversed($client, $row)] + self::rateOf($row, $rates));
         }
 
         return $this->page($entries, $asOf, $after === null ? ['step' => 'arrivals', 'after' => null] + $cursor : ['after' => $after] + $cursor);
@@ -168,7 +213,7 @@ final class StripeSettlementSource implements SettlementSource
         $done = self::afterPayouts(['payouts' => array_slice($cursor['payouts'], 1)] + $cursor);
 
         if (!is_bool($automatic) || $postedAt === null || StripeMovement::kind($row) !== SettlementEntry::PAYOUT) {
-            $this->problems[] = "Stripe's payout {$id} could not be read.";
+            $this->unreadable("Stripe's payout {$id} could not be read.");
 
             return $this->page([], $asOf, ['cut' => true] + $done);
         }
@@ -188,12 +233,14 @@ final class StripeSettlementSource implements SettlementSource
         };
 
         if ($itemized === true) {
-            [$rows, $after, $asOf] = $this->list('balance_read', $cursor['after'], static fn (array $page) => $client->balanceTransactions->all($page + ['payout' => $id]));
+            $list = static fn (array $page) => $client->balanceTransactions->all($page + ['payout' => $id]);
+            [$rows, $after, $asOf] = $this->list('balance_read', $cursor['after'], $list);
+            $rates = $this->rates($rows, $cursor['after'], $list);
 
             foreach ($rows as $member) {
                 // The payout is in its own list; a movement that took this very payout back was not carried by it.
                 if (StripeMovement::source($member) !== $id && StripeMovement::kind($member) !== SettlementEntry::PAYOUT) {
-                    $entries[] = $this->read($member, $cursor, static fn (): array => ['payout' => $id]);
+                    $entries[] = $this->read($member, $cursor, static fn (): array => ['payout' => $id] + self::rateOf($member, $rates));
                 }
             }
 
@@ -223,7 +270,11 @@ final class StripeSettlementSource implements SettlementSource
         $interval = self::interval($request);
 
         if ($available['to']->getTimestamp() < $interval['lt'] || $available['from']->getTimestamp() > $interval['gte']) {
-            return $this->unfinished($cursor, "Stripe's balance report covers {$available['from']->format('Y-m-d H:i')} to {$available['to']->format('Y-m-d H:i')} UTC only.");
+            // The note has no dates: each new note asks the operator again.
+            [$reason, $note] = $available['from']->getTimestamp() > $interval['gte'] ? ['other', "Stripe's balance report begins after this period does."]
+                : ['report_not_ready', "Stripe's balance report does not cover this period yet."];
+
+            return $this->unfinished($cursor, $reason, $note, "Stripe's balance report covers {$available['from']->format('Y-m-d H:i')} to {$available['to']->format('Y-m-d H:i')} UTC only.");
         }
 
         $parameters = ['interval_start' => $interval['gte'], 'interval_end' => $interval['lt']];
@@ -231,15 +282,15 @@ final class StripeSettlementSource implements SettlementSource
 
         foreach ($runs->toArray()['data'] ?? [] as $run) {
             // Loosely, since the order of the parameters is Stripe's; a run with more of them, such as a currency, is another report.
-            if (($run['report_type'] ?? null) === self::REPORT && array_filter($run['parameters'] ?? [], static fn ($v) => $v !== null) == $parameters
+            if (($run['report_type'] ?? null) === self::REPORT && ($run['id'] ?? null) !== ($cursor['instead'] ?? null) && array_filter($run['parameters'] ?? [], static fn ($v) => $v !== null) == $parameters
                 && in_array($run['status'] ?? null, ['pending', 'succeeded'], true)) {
-                return $this->page([], self::asOf($runs), ['step' => 'report', 'run' => (string) $run['id'], 'poll' => 0] + $cursor);
+                return $this->page([], self::asOf($runs), ['step' => 'report', 'run' => (string) $run['id'], 'poll' => 0, 'asked' => Carbon::now()->getTimestamp()] + $cursor);
             }
         }
 
         $run = $this->ask(self::PERMISSIONS[2], static fn () => $client->reporting->reportRuns->create(['report_type' => self::REPORT, 'parameters' => $parameters]));
 
-        return $this->page([], self::asOf($run), ['step' => 'report', 'run' => (string) $run->id, 'poll' => 0] + $cursor);
+        return $this->page([], self::asOf($run), ['step' => 'report', 'run' => (string) $run->id, 'poll' => 0, 'asked' => Carbon::now()->getTimestamp()] + $cursor);
     }
 
     /** @param array<string, mixed> $cursor */
@@ -247,10 +298,16 @@ final class StripeSettlementSource implements SettlementSource
     {
         $run = $this->ask(self::PERMISSIONS[2], static fn () => $client->reporting->reportRuns->retrieve((string) $cursor['run']));
         $data = $run->toArray();
+        $age = Carbon::now()->getTimestamp() - ($cursor['asked'] ?? 0);
+        $another = ['step' => 'balances', 'instead' => $cursor['run']] + $cursor;
+
+        if ($age >= self::REUSE_SECONDS) {
+            return $this->page([], self::asOf($run), $another);
+        }
 
         if (($data['status'] ?? null) === 'pending') {
             if ($cursor['poll'] >= self::POLLS) {
-                return $this->unfinished($cursor, "Stripe's balance report {$cursor['run']} is not ready yet. Read the period again later.");
+                return $this->unfinished($cursor, 'report_not_ready', "Stripe's balance report is not ready yet.", "Stripe's balance report {$cursor['run']} is not ready yet. Read the period again later.");
             }
 
             ($this->sleep)(self::POLL_SECONDS);
@@ -262,16 +319,78 @@ final class StripeSettlementSource implements SettlementSource
 
         // The address is built here, so that the key goes to Stripe only.
         if (($data['status'] ?? null) !== 'succeeded' || !is_string($file) || preg_match('/^[A-Za-z0-9_]+$/D', $file) !== 1) {
-            return $this->unfinished($cursor, "Stripe could not prepare its balance report {$cursor['run']}. Read the period again later.");
+            return $age >= self::REPLACE_SECONDS ? $this->page([], self::asOf($run), $another)
+                : $this->unfinished($cursor, 'report_not_ready', 'Stripe could not prepare its balance report.', "Stripe could not prepare its balance report {$cursor['run']}. Read the period again later.");
         }
 
         $balances = StripeBalanceSummary::parse($this->download(self::FILES . $file . '/contents', $secret));
 
         if ($balances === null) {
-            return $this->unfinished($cursor, "Stripe's balance report {$cursor['run']} could not be read.");
+            return $age >= self::REPLACE_SECONDS ? $this->page([], self::asOf($run), $another)
+                : $this->unfinished($cursor, 'other', "Stripe's balance report could not be read.", "Stripe's balance report {$cursor['run']} could not be read.");
         }
 
         return $this->page([], self::asOf($run), $cursor, true, $balances);
+    }
+
+    /**
+     * The rates of a page. A transaction does not name the customer's currency, only the charge, refund or dispute behind
+     * it does, so a page with a rate is asked once more with these. A key that may not read them leaves the rates unknown.
+     *
+     * @param list<array<array-key, mixed>> $rows
+     * @param \Closure(array<string, mixed>): StripeObject $list
+     * @return array<string, ExchangeRate> by the id of the transaction
+     */
+    private function rates(array $rows, ?string $after, \Closure $list): array
+    {
+        $rated = array_filter($rows, static fn (array $row) => ($row['exchange_rate'] ?? null) !== null && is_string($row['id'] ?? null));
+
+        if ($rated === [] || !self::resumable()) {
+            return [];
+        }
+
+        try {
+            [$expanded] = $this->list('charge_read', $after, static function (array $page) use ($list): StripeObject {
+                try {
+                    return $list($page + ['expand' => ['data.source']]);
+                } catch (InvalidRequestException) {
+                    // The same request without the objects was answered.
+                    throw new PermissionMissing('charge_read');
+                }
+            });
+        } catch (PermissionMissing) {
+            return [];
+        }
+
+        $currencies = $rates = [];
+
+        foreach ($expanded as $row) {
+            $source = $row['source'] ?? null;
+
+            // Nothing else of the object is looked at: a charge names the customer.
+            if (is_string($row['id'] ?? null) && is_array($source) && in_array($source['object'] ?? null, ['charge', 'refund', 'dispute'], true) && is_string($source['currency'] ?? null)) {
+                $currencies[$row['id']] = $source['currency'];
+            }
+        }
+
+        foreach ($rated as $row) {
+            $rate = isset($currencies[$row['id']]) ? StripeMovement::rate($row, $currencies[$row['id']]) : null;
+            $rates += $rate === null ? [] : [$row['id'] => $rate];
+        }
+
+        return $rates;
+    }
+
+    /**
+     * @param array<array-key, mixed> $row
+     * @param array<string, ExchangeRate> $rates
+     * @return array{rate?: ExchangeRate}
+     */
+    private static function rateOf(array $row, array $rates): array
+    {
+        $rate = is_string($row['id'] ?? null) ? $rates[$row['id']] ?? null : null;
+
+        return $rate === null ? [] : ['rate' => $rate];
     }
 
     /** The movement this one takes back, when Stripe names exactly one for the same object. */
@@ -307,14 +426,21 @@ final class StripeSettlementSource implements SettlementSource
         if ($entry === null) {
             $cursor['cut'] = true;
             $id = is_string($row['id'] ?? null) ? substr($row['id'], 0, 64) : 'without an id';
-            $this->problems[] = "Stripe's balance transaction {$id} could not be read.";
+            $this->unreadable("Stripe's balance transaction {$id} could not be read.");
         }
 
         return $entry;
     }
 
+    private function unreadable(string $problem): void
+    {
+        $this->problems[] = $problem;
+        $this->missing ??= ['unreadable_movement', $problem];
+    }
+
     /**
-     * Rows that cannot be read do not stop the reading: the last page says that something is missing.
+     * An aFina without reasons ends a reading at the first incomplete page and begins the next one at the start. There
+     * rows that cannot be read do not stop the reading: the last page says that something is missing.
      *
      * @param list<SettlementEntry|null> $entries
      * @param array<string, mixed> $next
@@ -322,13 +448,25 @@ final class StripeSettlementSource implements SettlementSource
      */
     private function page(array $entries, \DateTimeInterface|string $asOf, array $next, bool $last = false, array $balances = []): SettlementPage
     {
-        return new SettlementPage(array_values(array_filter($entries)), $asOf, $balances, $last ? null : $next, !$last || !$next['cut']);
+        $entries = array_values(array_filter($entries));
+
+        if ($this->missing !== null && self::resumable()) {
+            return new SettlementPage($entries, $asOf, $balances, null, false, ...$this->missing);
+        }
+
+        return new SettlementPage($entries, $asOf, $balances, $last ? null : $next, !$last || !$next['cut']);
     }
 
-    /** @param array<string, mixed> $cursor */
-    private function unfinished(array $cursor, string $problem): SettlementPage
+    /**
+     * @param array<string, mixed> $cursor
+     * @param string $reason one of SettlementPage::REASONS
+     * @param string $note for aFina's review: the same text for the same cause, so without ids of runs
+     * @param string $problem for the command
+     */
+    private function unfinished(array $cursor, string $reason, string $note, string $problem): SettlementPage
     {
         $this->problems[] = $problem;
+        $this->missing = [$reason, $note];
 
         return $this->page([], Carbon::now(), ['cut' => true] + $cursor, true);
     }
@@ -403,22 +541,22 @@ final class StripeSettlementSource implements SettlementSource
         try {
             return $call();
         } catch (PermissionException) {
-            throw self::refused($permission);
+            throw new PermissionMissing($permission);
         } catch (AuthenticationException) {
             throw new SettlementException('Stripe refused the secret key of this connection.');
         } catch (ApiErrorException $e) {
             throw new SettlementException('Stripe did not answer a settlement request (' . ($e->getHttpStatus() ?? 'no connection') . ').');
-        } catch (SettlementException $e) {
+        } catch (SettlementException|PermissionMissing $e) {
             throw $e;
         } catch (\Throwable) {
             throw new SettlementException('Stripe answered a settlement request with something that cannot be read.');
         }
     }
 
-    private static function refused(string $permission): SettlementException
+    private static function refused(PermissionMissing $e): SettlementException
     {
-        return new SettlementException("The Stripe key of this connection lacks the permission {$permission}. Settlements need " . implode(', ', self::PERMISSIONS)
-            . ': add them to the restricted key in the Stripe Dashboard, or turn settlements off. Payments and refunds work without them.');
+        return new SettlementException($e->getMessage() . ' Settlements need ' . implode(', ', self::PERMISSIONS)
+            . ': add them to the restricted key in the Stripe Dashboard, or turn settlements off. Payments and refunds work without them.', self::REFUSED);
     }
 
     /** The report is a CSV file, which the SDK's JSON calls cannot read. */
@@ -432,7 +570,7 @@ final class StripeSettlementSource implements SettlementSource
 
         return match (true) {
             // The permissions reference names none for the contents of a file.
-            $status === 403 => throw self::refused('file_read'),
+            $status === 403 => throw new PermissionMissing('file_read'),
             $status !== 200 || !is_string($body) => throw new SettlementException("Stripe did not answer a settlement request ({$status})."),
             default => $body,
         };
