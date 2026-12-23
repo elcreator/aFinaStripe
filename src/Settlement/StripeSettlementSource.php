@@ -95,6 +95,12 @@ final class StripeSettlementSource implements SettlementSource
         return $this->problems;
     }
 
+    /** Why the last page asked for is incomplete, one of SettlementPage::REASONS; also where aFina's tables cannot keep it yet. */
+    public function reason(): ?string
+    {
+        return $this->missing[0] ?? null;
+    }
+
     /** @throws SettlementException Stripe cannot be asked, or refused; the message names what to do and never the key */
     public function movements(SettlementRequest $request): SettlementPage
     {

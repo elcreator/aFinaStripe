@@ -118,7 +118,7 @@ class StripeSettlementsCommand extends Command
                     ...(StripeSettlementSource::resumable() ? ['resume' => !$this->option('again')] : []));
                 $this->tell($connection, $day, $statement);
 
-                if ($statement->problem !== null && ($statement->reason ?? null) === 'permission_missing') {
+                if ($source->reason() === 'permission_missing') {
                     // It is missing for every other day as well.
                     throw new SettlementException($source->problems()[0] ?? (string) $statement->note);
                 }

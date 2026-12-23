@@ -51,6 +51,15 @@ it('names a refused report permission in the review and goes on from there once 
         ->and(($this->review)())->toBe([]);
 });
 
+it('stops at a refused permission also before the migration that keeps reasons', function () {
+    $this->stripe->forbidden = ['/v1/payouts'];
+    Illuminate\Support\Facades\Schema::table(SettlementQueries::IMPORTS, static fn ($table) => $table->dropColumn('resume_state'));
+
+    [$code, $out] = stripeSettleCommand(['--from' => '2027-01-05', '--to' => '2027-01-06']);
+
+    expect($code)->toBe(1)->and($out)->toContain('payout_read')->not->toContain('2027-01-06');
+});
+
 it('reports a refused permission also when every day is done', function () {
     $this->stripe->txn('txn_1', 'charge', 1000, '2027-01-05')->summary('2027-01-05', '0.00', '10.00');
     stripeSettleCommand($this->day);
@@ -213,6 +222,16 @@ it('quotes a rate in major units with the digits of Stripe', function (string $f
     ['kwd', 'usd', 0.325, '3.25'], ['usd', 'kwd', 3.07, '3.07', 10], ['isk', 'eur', 0.0067, '0.0067'],
     ['eur', 'eur', 1.0, null], ['xxx?', 'eur', 1.0, null], ['usd', 'eur', null, null], ['usd', 'eur', 0.0, null], ['usd', 'eur', -1.0, null],
 ]);
+
+it('writes the same rate whatever precision PHP serializes floats with', function () {
+    $before = ini_set('serialize_precision', '17');
+
+    try {
+        expect(StripeMovement::rate(['currency' => 'eur', 'exchange_rate' => 0.92, 'created' => 1798761600], 'usd')->rate)->toBe('0.92');
+    } finally {
+        ini_set('serialize_precision', $before);
+    }
+});
 
 it('counts a charge that failed after it was booked as money that left', function () {
     $this->stripe->txn('txn_1', 'charge', 1000, '2027-01-05', ['source' => 'py_1'])->txn('txn_2', 'charge_failure', -1000, '2027-01-05', ['source' => 'py_1', 'type' => 'payment_failure_refund'])

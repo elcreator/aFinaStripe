@@ -110,7 +110,8 @@ day are recorded.
   it, has movements and an open review about its balance.
 - **Amounts in the customer's currency.** A charge in another currency counts with the amount and fee Stripe settled. The
   amount the customer paid is not recorded. The rate is not either when the key may not read charges, or for conversions,
-  payouts and other movements.
+  payouts and other movements. What Stripe answers when a key may not read the objects behind a list was not seen: a refusal
+  (403 or 400) is taken for that.
 - Whether both sides of a `currency_conversion` name the same object is not documented. If they do not, each stays open for
   review.
 - Balances other than payments and reserves, such as Issuing, are lines of their own without opening and closing balances.

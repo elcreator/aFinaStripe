@@ -136,18 +136,18 @@ final class StripeMovement
         $rate = $row['exchange_rate'] ?? null;
         $on = self::time($row['created'] ?? null);
 
-        // Shortest text that is the same float again: the digits Stripe sent.
-        if ($fromDecimals === null || $toDecimals === null || $on === null || (!is_float($rate) && !is_int($rate))
-            || preg_match('/^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/iD', var_export($rate, true), $m) !== 1) {
+        if ($fromDecimals === null || $toDecimals === null || $on === null || (!is_float($rate) && !is_int($rate)) || $rate <= 0) {
             return null;
         }
 
+        // Shortest text that is the same float again: the digits Stripe sent, whatever serialize_precision is.
+        for ($places = 0; $places < 18 && (float) sprintf("%.{$places}F", $rate) !== (float) $rate; $places++);
+        $m = explode('.', sprintf("%.{$places}F", $rate));
+
         // 100 JPY = 0.64 USD keeps the digits as quoted, where 1 JPY = 0.0064 USD would need more of them.
         $per = 10 ** max(0, $toDecimals - $fromDecimals);
-        $point = strlen($m[1]) + (int) ($m[3] ?? 0) + max(0, $fromDecimals - $toDecimals);
-        $digits = $m[1] . ($m[2] ?? '');
-        $digits = str_pad($point > 0 ? $digits : str_repeat('0', 1 - $point) . $digits, max(1, $point), '0');
-        $point = max(1, $point);
+        $point = strlen($m[0]) + max(0, $fromDecimals - $toDecimals);
+        $digits = str_pad(implode('', $m), $point, '0');
         $decimals = rtrim(substr($digits, $point), '0');
         $whole = ltrim(substr($digits, 0, $point), '0');
 
