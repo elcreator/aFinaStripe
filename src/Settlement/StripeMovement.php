@@ -6,6 +6,7 @@ use Elcreator\aFina\Events\InvalidEventException;
 use Elcreator\aFina\Events\Money;
 use Elcreator\aFina\Events\MoneyException;
 use Elcreator\aFina\Events\Payments\PaymentFee;
+use Elcreator\aFina\Fx\ExchangeRate;
 use Elcreator\aFina\Reconciliation\Unavailable;
 use Elcreator\aFina\Settlement\SettlementEntry;
 use Elcreator\aFinaStripe\StripeAmount;
@@ -57,6 +58,11 @@ final class StripeMovement
         $category = self::text($row, 'reporting_category');
         $amount = is_int($row['amount'] ?? null) ? $row['amount'] : 0;
         $kind = self::TYPES[$type] ?? self::CATEGORIES[$category] ?? SettlementEntry::OTHER;
+
+        // An aFina before 0.1.85 has no kind for it: there it stays an adjustment.
+        if ($category === 'charge_failure' && !isset(self::TYPES[$type]) && defined(SettlementEntry::class . '::CHARGE_FAILURE')) {
+            return $amount > 0 ? SettlementEntry::OTHER : SettlementEntry::CHARGE_FAILURE;
+        }
 
         return match (true) {
             $kind === 0 => $amount < 0 ? SettlementEntry::RESERVE_HOLD : SettlementEntry::RESERVE_RELEASE,
@@ -113,6 +119,43 @@ final class StripeMovement
         $source = $row['source'] ?? null;
 
         return is_string($source) && preg_match('/^[A-Za-z0-9_]{1,191}$/D', $source) === 1 ? $source : null;
+    }
+
+    /**
+     * The rate of a charge, refund or dispute in another currency. Stripe's `exchange_rate` turns the smallest units of
+     * the customer's currency into those of the balance; ExchangeRate counts in major units.
+     *
+     * @param array<array-key, mixed> $row a balance transaction
+     * @param string $from the customer's currency, which only the source object names
+     */
+    public static function rate(array $row, string $from): ?ExchangeRate
+    {
+        $from = strtoupper($from);
+        $to = strtoupper(self::text($row, 'currency'));
+        [$fromDecimals, $toDecimals] = [StripeAmount::exponent($from), StripeAmount::exponent($to)];
+        $rate = $row['exchange_rate'] ?? null;
+        $on = self::time($row['created'] ?? null);
+
+        if ($fromDecimals === null || $toDecimals === null || $on === null || (!is_float($rate) && !is_int($rate)) || $rate <= 0) {
+            return null;
+        }
+
+        // Shortest text that is the same float again: the digits Stripe sent, whatever serialize_precision is.
+        for ($places = 0; $places < 18 && (float) sprintf("%.{$places}F", $rate) !== (float) $rate; $places++);
+        $m = explode('.', sprintf("%.{$places}F", $rate));
+
+        // 100 JPY = 0.64 USD keeps the digits as quoted, where 1 JPY = 0.0064 USD would need more of them.
+        $per = 10 ** max(0, $toDecimals - $fromDecimals);
+        $point = strlen($m[0]) + max(0, $fromDecimals - $toDecimals);
+        $digits = str_pad(implode('', $m), $point, '0');
+        $decimals = rtrim(substr($digits, $point), '0');
+        $whole = ltrim(substr($digits, 0, $point), '0');
+
+        try {
+            return new ExchangeRate($from, $to, ($whole === '' ? '0' : $whole) . ($decimals === '' ? '' : ".{$decimals}"), 'stripe', $on->format('Y-m-d'), per: $per);
+        } catch (\InvalidArgumentException) {
+            return null;
+        }
     }
 
     public static function time(mixed $timestamp): ?\DateTimeImmutable

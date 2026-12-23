@@ -8,6 +8,14 @@ tags and pull requests.
 
 ### Added
 
+- Settlements with aFina 0.1.85 ([docs](docs/settlements.md#a-day-that-is-not-complete)); with an older one they work as
+  before:
+  - An incomplete day says why in aFina's review: `permission_missing`, `report_not_ready`, `unreadable_movement` or
+    `other`, with a note. A page with a movement that cannot be read records none of its movements and is read again.
+  - `afina:stripe:settlements` goes on with the page a day stopped at. `--again` reads each day from its start.
+  - The `exchange_rate` of a charge, refund or dispute is kept, when the key may read these objects.
+  - `charge_failure` is a kind of its own instead of an adjustment. A bounced debit recorded as an adjustment before is
+    shown as corrected once, when its day is read again.
 - Settlements (`settlements.enabled`, off by default): `afina:stripe:settlements` reads the balance transactions, payouts
   and balance summaries of a Stripe account day by day, and aFina reconciles them per currency. It needs an aFina with
   settlements and a key with the permissions `balance_read`, `payout_read` and `report_runs_and_report_types_read`.

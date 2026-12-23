@@ -39,6 +39,10 @@ class FakeStripeBalance extends FakeStripeHttp
     public int $perPage = 100;
     /** @var list<string> path prefixes the key may not use */
     public array $forbidden = [];
+    /** @var array<string, string> id of a charge, refund or dispute => the customer's currency */
+    public array $sources = [];
+    /** What a key gets that may not read the objects behind transactions; null lets it. */
+    public ?int $expandStatus = null;
     /** The request that fails once, counted from 1. */
     public ?int $failAt = null;
 
@@ -99,8 +103,14 @@ class FakeStripeBalance extends FakeStripeHttp
             return [$this->csv ?? $this->csv(basename(dirname($path))), 200, $date];
         }
 
+        if (isset($params['expand']) && $path === '/v1/balance_transactions' && $this->expandStatus !== null) {
+            return [json_encode(stripeError('invalid_request_error', 'You may not expand this')), $this->expandStatus, $date];
+        }
+
         $body = match (true) {
-            $path === '/v1/balance_transactions' => $this->page($params, array_filter($this->transactions, fn (array $t) => $this->fits($t, $params))),
+            $path === '/v1/balance_transactions' => $this->page($params, array_map(fn (array $t) => isset($params['expand'], $this->sources[$t['source'] ?? '']) ? ['source' => [
+                'id' => $t['source'], 'object' => 'charge', 'currency' => $this->sources[$t['source']], 'billing_details' => ['name' => STRIPE_FIN_PII_NAME]]] + $t : $t,
+                array_filter($this->transactions, fn (array $t) => $this->fits($t, $params)))),
             $path === '/v1/payouts' => $this->page($params, array_filter($this->payouts, static fn (array $p) => self::within($p['arrival_date'], $params['arrival_date']))),
             str_starts_with($path, '/v1/payouts/') => ['balance_transaction' => $this->transactions[$this->payouts[basename($path)]['balance_transaction']]] + $this->payouts[basename($path)],
             $path === '/v1/reporting/report_types/balance.summary.1' => ['id' => 'balance.summary.1', 'object' => 'reporting.report_type',
