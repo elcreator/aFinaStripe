@@ -4,6 +4,7 @@ namespace Elcreator\aFinaStripe;
 
 use Carbon\Carbon;
 use Elcreator\aFina\Connections\ConnectionInterface;
+use Elcreator\aFina\Connections\ConnectionRepository;
 use Elcreator\aFina\Events\Money;
 use Elcreator\aFina\Finance\Contracts\ChangesPriceWhenPaid;
 use Elcreator\aFina\Finance\Contracts\ExpiresCheckout;
@@ -42,6 +43,7 @@ use Elcreator\aFina\Finance\Webhooks\WebhookVerificationException;
 use Elcreator\aFina\Operations\OperationContext;
 use Elcreator\aFina\Operations\Recovery;
 use Elcreator\aFina\Security\SecretMask;
+use Illuminate\Container\Container;
 use Stripe\ApiRequestor;
 use Stripe\Exception\ApiConnectionException;
 use Stripe\Exception\ApiErrorException;
@@ -153,9 +155,11 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      * @param string $dashboardRefunds `cms.settings.aFinaStripe.refunds.dashboard`: DASHBOARD_WEBHOOK or DASHBOARD_MANUAL;
      *        anything else is manual, so nothing is applied that the setting did not ask for
      * @param RefundQueries|null $refunds the kernel's refunds of a payment, asked again right before an adoption; null reads the default connection
+     * @param ConnectionRepository|null $connections where health() reads the keys; null takes the kernel's from the container
      */
     public function __construct(private ?ClientInterface $http = null, private int $leaseSeconds = self::DEFAULT_LEASE_SECONDS,
-        string $dashboardRefunds = self::DASHBOARD_WEBHOOK, private ?RefundQueries $refunds = null)
+        string $dashboardRefunds = self::DASHBOARD_WEBHOOK, private ?RefundQueries $refunds = null,
+        private ?ConnectionRepository $connections = null)
     {
         $this->dashboardRefunds = $dashboardRefunds === self::DASHBOARD_WEBHOOK ? self::DASHBOARD_WEBHOOK : self::DASHBOARD_MANUAL;
     }
@@ -228,9 +232,70 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         return self::manifestDefinition();
     }
 
+    /**
+     * "Check connection": reads only. The key must be of the connection's mode and may list Checkout Sessions, which
+     * every payment and its recovery need; the account it belongs to is compared by the kernel. A restricted key
+     * may not be allowed to read the account, and a mock answers with its own: then `account_checked` is false.
+     *
+     * Without the signing secret the check fails, because a payment would be taken and never recorded. The kernel
+     * stores a failed check as the connection's status and takes no payments then, so an answer that says nothing
+     * about the connection (a timeout, a rate limit, Stripe being down) leaves a working connection working.
+     */
     public function health(ConnectionInterface $connection): ProviderHealth
     {
-        return new ProviderHealth(false, $connection->environment(), $connection->accountKey(), [], 'Not implemented yet.');
+        $keys = ($this->connections ?? Container::getInstance()->make(ConnectionRepository::class))->credentials($connection->id());
+        $secret = (string) ($keys['secret_key'] ?? '');
+
+        if ($secret === '') {
+            return new ProviderHealth(false, checks: ['secret_key' => false], message: 'The secret key is not entered.');
+        }
+
+        if (!preg_match('/^[sr]k_(test|live)_/', $secret, $m) || $m[1] !== $connection->environment()) {
+            return new ProviderHealth(false, checks: ['secret_key' => false],
+                message: "The secret key is not a {$connection->environment()} key, but this is a {$connection->environment()} connection.");
+        }
+
+        $checks = ['secret_key' => true];
+
+        try {
+            $client = $this->client($secret);
+            $client->checkout->sessions->all(['limit' => 1]);
+            $checks['checkout_sessions'] = true;
+            $account = self::testApiBase($secret) === null ? $this->accountOf($client) : null;
+        } catch (PermissionException) {
+            return new ProviderHealth(false, $m[1], checks: $checks + ['checkout_sessions' => false],
+                message: 'The key may not read Checkout Sessions. Give the restricted key write access to Checkout Sessions and Refunds, and read access to PaymentIntents.');
+        } catch (\Throwable $e) {
+            [$status, $code] = $this->classify($e, $secret);
+
+            return $status === OutcomeStatus::UNKNOWN
+                ? new ProviderHealth($connection->status() === 'active', $m[1], checks: $checks + ['reachable' => false],
+                    message: "Stripe did not answer the check ({$code}). Try again later.")
+                : new ProviderHealth(false, $m[1], checks: ['secret_key' => false], message: "Stripe refused the secret key ({$code}).");
+        }
+
+        $checks['account_checked'] = $account !== null;
+
+        if ((string) ($keys['webhook_secret'] ?? '') === '') {
+            return new ProviderHealth(false, $m[1], $account, $checks + ['webhook_secret' => false],
+                'The key works. Add the webhook in Stripe and enter its signing secret: payments are recorded from webhooks only.');
+        }
+
+        return new ProviderHealth(true, $m[1], $account, $checks + ['webhook_secret' => true], $account === null
+            ? 'The key works. This key cannot tell its account, so compare the account ID with the Stripe Dashboard.'
+            : 'The key works and belongs to this account.');
+    }
+
+    /** The account a key belongs to, or null when a restricted key may not read it. */
+    private function accountOf(StripeClient $client): ?string
+    {
+        try {
+            $id = $client->accounts->retrieve()->id;
+        } catch (PermissionException) {
+            return null;
+        }
+
+        return is_string($id) && $id !== '' ? $id : null;
     }
 
     public function checkout(SubscriptionCheckoutRequest $request): SubscriptionCheckout
