@@ -35,6 +35,8 @@ tags and pull requests.
 
 ### Changed
 
+- Requires aFina 0.1.98. Until then an agent, and a role without the capture permission, could cancel a payment as soon as
+  a provider supports it.
 - `afina:finance:recover` sends one or two requests to Stripe for each pending payment that is due. A restricted key needs
   read access to PaymentIntents and Charges for payments the customer completed; without it webhooks record them as before.
 - Docs: money is recorded from verified webhooks and authenticated lookups, not from webhooks only.

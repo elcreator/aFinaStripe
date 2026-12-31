@@ -31,7 +31,7 @@ lookups through the [aFina](https://github.com/elcreator/aFina) Finance layer.
 
 - PHP 8.3+ with `ext-json`
 - Evolution CMS 3.5.9+
-- aFina (`elcreator/afina`) 0.1.78 or later with its Finance layer, and the CMS scheduler running
+- aFina (`elcreator/afina`) 0.1.98 or later with its Finance layer, and the CMS scheduler running
   every minute (see aFina's "Scheduled tasks" in its operations docs)
 - A Stripe account
 - Optional: sCommerce, to offer the methods at checkout
