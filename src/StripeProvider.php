@@ -3,6 +3,7 @@
 namespace Elcreator\aFinaStripe;
 
 use Carbon\Carbon;
+use Elcreator\aFina\Connections\Connection;
 use Elcreator\aFina\Connections\ConnectionInterface;
 use Elcreator\aFina\Connections\ConnectionRepository;
 use Elcreator\aFina\Events\Money;
@@ -233,17 +234,19 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     }
 
     /**
-     * "Check connection": reads only. The key must be of the connection's mode and may list Checkout Sessions, which
-     * every payment and its recovery need; the account it belongs to is compared by the kernel. A restricted key
+     * "Check connection": changes nothing. The key must be of the connection's mode and may list and write Checkout
+     * Sessions, which every payment and its recovery need; the account it belongs to is compared by the kernel. A restricted key
      * may not be allowed to read the account, and a mock answers with its own: then `account_checked` is false.
      *
      * Without the signing secret the check fails, because a payment would be taken and never recorded. The kernel
      * stores a failed check as the connection's status and takes no payments then, so an answer that says nothing
-     * about the connection (a timeout, a rate limit, Stripe being down) leaves a working connection working.
+     * about the connection (a timeout, a rate limit, Stripe being down) leaves a working connection working, but only
+     * with the keys its last check accepted: the kernel stores new keys before it checks them.
      */
     public function health(ConnectionInterface $connection): ProviderHealth
     {
-        $keys = ($this->connections ?? Container::getInstance()->make(ConnectionRepository::class))->credentials($connection->id());
+        $connections = $this->connections ?? Container::getInstance()->make(ConnectionRepository::class);
+        $keys = $connections->credentials($connection->id());
         $secret = (string) ($keys['secret_key'] ?? '');
 
         if ($secret === '') {
@@ -260,18 +263,28 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         try {
             $client = $this->client($secret);
             $client->checkout->sessions->all(['limit' => 1]);
+
+            if ($secret[0] === 'r') {
+                $this->assertWritesSessions($client, $m[1]);
+            }
+
             $checks['checkout_sessions'] = true;
             $account = self::testApiBase($secret) === null ? $this->accountOf($client) : null;
         } catch (PermissionException) {
             return new ProviderHealth(false, $m[1], checks: $checks + ['checkout_sessions' => false],
-                message: 'The key may not read Checkout Sessions. Give the restricted key write access to Checkout Sessions and Refunds, and read access to PaymentIntents.');
+                message: 'The key may not read and write Checkout Sessions. Give the restricted key write access to Checkout Sessions and Refunds, and read access to PaymentIntents.');
         } catch (\Throwable $e) {
             [$status, $code] = $this->classify($e, $secret);
 
-            return $status === OutcomeStatus::UNKNOWN
-                ? new ProviderHealth($connection->status() === 'active', $m[1], checks: $checks + ['reachable' => false],
-                    message: "Stripe did not answer the check ({$code}). Try again later.")
-                : new ProviderHealth(false, $m[1], checks: ['secret_key' => false], message: "Stripe refused the secret key ({$code}).");
+            if ($status !== OutcomeStatus::UNKNOWN) {
+                return new ProviderHealth(false, $m[1], checks: ['secret_key' => false], message: "Stripe refused the secret key ({$code}).");
+            }
+
+            $verified = $connection->status() === 'active' && self::keysVerified($connection, $connections->lastCheck($connection->id()));
+
+            return new ProviderHealth($verified, $m[1], checks: $checks + ['reachable' => false],
+                message: "Stripe did not answer the check ({$code}). " . ($verified ? 'Try again later.'
+                    : 'These keys are not verified yet, so the connection takes no payments until a check succeeds. Try again later.'));
         }
 
         $checks['account_checked'] = $account !== null;
@@ -284,6 +297,32 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         return new ProviderHealth(true, $m[1], $account, $checks + ['webhook_secret' => true], $account === null
             ? 'The key works. This key cannot tell its account, so compare the account ID with the Stripe Dashboard.'
             : 'The key works and belongs to this account.');
+    }
+
+    /**
+     * Whether the last check accepted the keys stored now. Kernels before 0.1.81 do not record which keys a check was
+     * about; then they count as not verified.
+     *
+     * @param array<string, mixed>|null $last
+     */
+    private static function keysVerified(ConnectionInterface $connection, ?array $last): bool
+    {
+        return $connection instanceof Connection && ($last['status'] ?? null) === 'active'
+            && ($last['credentials_revision'] ?? null) === $connection->credentialsRevision();
+    }
+
+    /**
+     * Listing proves read access only. Expiring a session that cannot exist needs write access and changes nothing:
+     * Stripe answers that there is no such session, or 403.
+     *
+     * @throws PermissionException
+     */
+    private function assertWritesSessions(StripeClient $client, string $mode): void
+    {
+        try {
+            $client->checkout->sessions->expire("cs_{$mode}_afina_connection_check");
+        } catch (InvalidRequestException) {
+        }
     }
 
     /** The account a key belongs to, or null when a restricted key may not read it. */

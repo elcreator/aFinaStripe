@@ -10,7 +10,9 @@ tags and pull requests.
 
 - *Check connection* works. It always failed with "Not implemented yet.", and aFina keeps the outcome as the connection's
   status, so a Stripe connection made in the manager never became active and checking a working one stopped its
-  payments. It now asks Stripe whether the key works, is of the connection's mode and belongs to its account.
+  payments. It now asks Stripe whether the key works, is of the connection's mode, may write Checkout Sessions and
+  belongs to its account. When Stripe does not answer, only a connection whose current keys were already checked stays
+  active.
   A connection whose status is `error` for this reason becomes active with the next check.
 
 ### Added

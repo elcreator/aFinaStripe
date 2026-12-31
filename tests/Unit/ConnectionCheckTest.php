@@ -30,6 +30,8 @@ beforeEach(function () {
     $this->account = fn (string $id) => ['id' => $id, 'object' => 'account'];
     $this->create = fn (string $key = STRIPE_FAKE_SECRET_KEY, array $more = []) => $this->manager->create('stripe', '', 'test', '',
         ['account_id' => 'acct_new_2', 'environment' => 'test'], ['secret_key' => $key] + $more);
+    /** What a restricted key with write access gets for a session that does not exist. */
+    $this->noSession = stripeError('invalid_request_error', 'No such checkout.session', 'resource_missing');
     $this->withSecret = ['webhook_secret' => STRIPE_FAKE_WEBHOOK_SECRET];
     /** An active connection made in the manager. */
     $this->working = function (): Connection {
@@ -69,12 +71,24 @@ it('leaves a working connection active and taking payments when it is checked', 
 });
 
 it('activates with a restricted key that may not read the account, and says what was not checked', function () {
-    $this->http->reply($this->sessions)->reply(stripeError('invalid_request_error', 'The provided key does not have the required permissions.'), 403);
+    $this->http->reply($this->sessions)->reply($this->noSession, 404)
+        ->reply(stripeError('invalid_request_error', 'The provided key does not have the required permissions.'), 403);
     $saved = ($this->create)(str_replace('sk_', 'rk_', STRIPE_FAKE_SECRET_KEY), $this->withSecret);
 
     expect($saved->connection->status())->toBe('active')
         ->and($saved->check->checks['account_checked'])->toBeFalse()
-        ->and($saved->check->message)->toContain('compare the account ID');
+        ->and($saved->check->message)->toContain('compare the account ID')
+        ->and($this->http->requests[1]['method'])->toBe('post')
+        ->and($this->http->requests[1]['url'])->toEndWith('/v1/checkout/sessions/cs_test_afina_connection_check/expire');
+});
+
+it('refuses a restricted key that may only read Checkout Sessions', function () {
+    $this->http->reply($this->sessions)->reply(stripeError('invalid_request_error', 'No permission'), 403);
+    $saved = ($this->create)(str_replace('sk_', 'rk_', STRIPE_FAKE_SECRET_KEY), $this->withSecret);
+
+    expect($saved->connection->status())->toBe('error')
+        ->and($saved->check->checks['checkout_sessions'])->toBeFalse()
+        ->and($saved->check->message)->toContain('may not read and write Checkout Sessions');
 });
 
 it('refuses what cannot take payments', function (\Closure $replies, string $message) {
@@ -84,7 +98,7 @@ it('refuses what cannot take payments', function (\Closure $replies, string $mes
     expect($saved->connection->status())->toBe('error')->and($saved->check->message)->toContain($message);
 })->with([
     'a key Stripe does not know' => [fn ($http) => $http->reply(stripeError('invalid_request_error', 'Invalid API Key provided'), 401), 'Stripe refused the secret key'],
-    'a key without access to Checkout Sessions' => [fn ($http) => $http->reply(stripeError('invalid_request_error', 'No permission'), 403), 'may not read Checkout Sessions'],
+    'a key without access to Checkout Sessions' => [fn ($http) => $http->reply(stripeError('invalid_request_error', 'No permission'), 403), 'may not read and write Checkout Sessions'],
     'a key of another account' => [fn ($http, $list) => $http->reply($list)->reply(['id' => 'acct_other', 'object' => 'account']), 'different account'],
 ]);
 
@@ -114,6 +128,26 @@ it('keeps a working connection active when Stripe does not answer, and never act
     'a rate limit' => [fn ($http) => $http->reply(stripeError('invalid_request_error', 'Too many requests', 'rate_limit'), 429)],
     'a server error' => [fn ($http) => $http->reply(stripeError('api_error', 'Down'), 500)],
 ]);
+
+it('does not keep a connection active with new keys Stripe did not answer about', function () {
+    $connection = ($this->working)();
+    $this->http->timeout();
+    $saved = $this->manager->setCredentials($connection->id(), ['secret_key' => STRIPE_FAKE_SECRET_KEY . 'new']);
+
+    expect($saved->connection->status())->toBe('error')
+        ->and($saved->check->message)->toContain('not verified yet');
+
+    $this->http->reply($this->sessions)->reply(($this->account)('acct_new_2'));
+    expect($this->manager->test($connection->id())->connection->status())->toBe('active');
+});
+
+it('stays active through several checks without an answer', function () {
+    $connection = ($this->working)();
+    $this->http->timeout()->timeout();
+    $this->manager->test($connection->id());
+
+    expect($this->manager->test($connection->id())->connection->status())->toBe('active');
+});
 
 it('recovers a connection an earlier version left in error', function () {
     $connection = ($this->working)();
