@@ -32,6 +32,11 @@ beforeEach(function () {
         ['account_id' => 'acct_new_2', 'environment' => 'test'], ['secret_key' => $key] + $more);
     /** What a restricted key with the permission gets for an object that does not exist. */
     $this->noObject = stripeError('invalid_request_error', 'No such object', 'resource_missing');
+    $this->allowed = function (int $times): void {
+        for ($i = 0; $i < $times; $i++) {
+            $this->http->reply($this->noObject, 404);
+        }
+    };
     $this->withSecret = ['webhook_secret' => STRIPE_FAKE_WEBHOOK_SECRET];
     /** An active connection made in the manager. */
     $this->working = function (): Connection {
@@ -71,27 +76,43 @@ it('leaves a working connection active and taking payments when it is checked', 
 });
 
 it('activates with a restricted key that may not read the account, and says what was not checked', function () {
-    $this->http->reply($this->sessions)->reply($this->noObject, 404)->reply($this->noObject, 404)->reply($this->noObject, 404)
-        ->reply(stripeError('invalid_request_error', 'The provided key does not have the required permissions.'), 403);
+    $this->http->reply($this->sessions);
+    ($this->allowed)(7);
+    $this->http->reply(stripeError('invalid_request_error', 'The provided key does not have the required permissions.'), 403);
     $saved = ($this->create)(str_replace('sk_', 'rk_', STRIPE_FAKE_SECRET_KEY), $this->withSecret);
 
     expect($saved->connection->status())->toBe('active')
         ->and($saved->check->checks['account_checked'])->toBeFalse()
         ->and($saved->check->message)->toContain('compare the account ID')
-        ->and(array_map(static fn ($r) => $r['method'] . ' ' . parse_url($r['url'], PHP_URL_PATH), array_slice($this->http->requests, 1, 3)))->toBe([
+        ->and(array_map(static fn ($r) => $r['method'] . ' ' . parse_url($r['url'], PHP_URL_PATH), array_slice($this->http->requests, 1, 7)))->toBe([
             'post /v1/checkout/sessions/cs_test_afina_connection_check/expire',
             'post /v1/refunds/re_afina_connection_check',
             'get /v1/payment_intents/pi_afina_connection_check',
-        ]);
+            'post /v1/subscriptions/sub_afina_connection_check',
+            'post /v1/subscription_schedules/sub_sched_afina_connection_check',
+            'get /v1/prices/price_afina_connection_check',
+            'get /v1/invoice_payments/inpay_afina_connection_check',
+        ])
+        ->and($saved->check->message)->not->toContain('subscriptions');
+});
+
+it('activates a restricted key for payments only, and names what subscriptions lack', function () {
+    $this->http->reply($this->sessions);
+    ($this->allowed)(3);
+    $denied = stripeError('invalid_request_error', 'No permission');
+    $this->http->reply($denied, 403)->reply($denied, 403)->reply($this->noObject, 404)->reply($denied, 403)->reply(($this->account)('acct_new_2'));
+    $saved = ($this->create)(str_replace('sk_', 'rk_', STRIPE_FAKE_SECRET_KEY), $this->withSecret);
+
+    expect($saved->connection->status())->toBe('active')
+        ->and($saved->check->message)->toContain('not for subscriptions: it may not write Subscriptions, write Subscription Schedules, read Invoices.')
+        ->and($saved->check->checks['subscriptions'])->toBeFalse()
+        ->and($saved->check->checks)->not->toHaveKey('prices')
+        ->and($this->http->pending())->toBe(0);
 });
 
 it('refuses a restricted key that lacks a permission payments or refunds need', function (int $allowed, string $check, string $message) {
     $this->http->reply($this->sessions);
-
-    for ($i = 0; $i < $allowed; $i++) {
-        $this->http->reply($this->noObject, 404);
-    }
-
+    ($this->allowed)($allowed);
     $this->http->reply(stripeError('invalid_request_error', 'No permission'), 403);
     $saved = ($this->create)(str_replace('sk_', 'rk_', STRIPE_FAKE_SECRET_KEY), $this->withSecret);
 

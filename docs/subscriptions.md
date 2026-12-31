@@ -124,3 +124,4 @@ Dashboard refund's webhook is still unprocessed. See [Dashboard refunds](refunds
 
 Besides the access in the [Quick start](../README.md#quick-start), a restricted key needs write access to
 Subscriptions and Subscription Schedules and read access to Prices and Invoices (invoice payments).
+*Check connection* names what is missing; the connection still takes one-time payments without it.

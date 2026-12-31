@@ -264,11 +264,16 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             $client = $this->client($secret);
             $client->checkout->sessions->all(['limit' => 1]);
 
-            if ($secret[0] === 'r' && ($missing = self::missingPermission($client, $m[1])) !== null) {
-                return self::lacksPermission($m[1], $checks, ...$missing);
+            $restricted = $secret[0] === 'r';
+
+            foreach ($restricted ? self::denied(self::paymentAccess($client, $m[1])) : [] as $check => $access) {
+                return self::lacksPermission($m[1], $checks, $check, $access);
             }
 
             $checks['checkout_sessions'] = true;
+            // A key for payments only is fine, so this is told and fails nothing.
+            $noSubscriptions = $restricted ? iterator_to_array(self::denied(self::subscriptionAccess($client))) : [];
+            $checks += array_fill_keys(array_keys($noSubscriptions), false);
             $account = self::testApiBase($secret) === null ? $this->accountOf($client) : null;
         } catch (PermissionException) {
             return self::lacksPermission($m[1], $checks, 'checkout_sessions', 'read Checkout Sessions');
@@ -293,9 +298,10 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                 'The key works. Add the webhook in Stripe and enter its signing secret: payments are recorded from webhooks only.');
         }
 
-        return new ProviderHealth(true, $m[1], $account, $checks + ['webhook_secret' => true], $account === null
+        return new ProviderHealth(true, $m[1], $account, $checks + ['webhook_secret' => true], ($account === null
             ? 'The key works. This key cannot tell its account, so compare the account ID with the Stripe Dashboard.'
-            : 'The key works and belongs to this account.');
+            : 'The key works and belongs to this account.')
+            . ($noSubscriptions === [] ? '' : ' It is enough for payments, but not for subscriptions: it may not ' . implode(', ', $noSubscriptions) . '.'));
     }
 
     /**
@@ -310,30 +316,44 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             && ($last['credentials_revision'] ?? null) === $connection->credentialsRevision();
     }
 
-    /**
-     * The first permission a restricted key lacks, as [check, what the key may not do], or null. Each request names an
-     * object that cannot exist, so it changes nothing: Stripe answers that there is no such object, or 403.
-     *
-     * @return array{string, string}|null
-     */
-    private static function missingPermission(StripeClient $client, string $mode): ?array
+    /** @return array<string, array{string, \Closure}> what payments and refunds need: check => [access, request], see denied() */
+    private static function paymentAccess(StripeClient $client, string $mode): array
     {
-        $probes = [
-            ['checkout_sessions', 'write Checkout Sessions', static fn () => $client->checkout->sessions->expire("cs_{$mode}_afina_connection_check")],
-            ['refunds', 'write Refunds', static fn () => $client->refunds->update('re_afina_connection_check')],
-            ['payment_intents', 'read PaymentIntents', static fn () => $client->paymentIntents->retrieve('pi_afina_connection_check')],
+        return [
+            'checkout_sessions' => ['write Checkout Sessions', static fn () => $client->checkout->sessions->expire("cs_{$mode}_afina_connection_check")],
+            'refunds' => ['write Refunds', static fn () => $client->refunds->update('re_afina_connection_check')],
+            'payment_intents' => ['read PaymentIntents', static fn () => $client->paymentIntents->retrieve('pi_afina_connection_check')],
         ];
+    }
 
-        foreach ($probes as [$check, $access, $request]) {
+    /** @return array<string, array{string, \Closure}> what only subscriptions need besides, see docs/subscriptions.md */
+    private static function subscriptionAccess(StripeClient $client): array
+    {
+        return [
+            'subscriptions' => ['write Subscriptions', static fn () => $client->subscriptions->update('sub_afina_connection_check')],
+            'subscription_schedules' => ['write Subscription Schedules', static fn () => $client->subscriptionSchedules->update('sub_sched_afina_connection_check')],
+            'prices' => ['read Prices', static fn () => $client->prices->retrieve('price_afina_connection_check')],
+            'invoices' => ['read Invoices', static fn () => $client->invoicePayments->retrieve('inpay_afina_connection_check')],
+        ];
+    }
+
+    /**
+     * The access a restricted key lacks. Each request names an object that cannot exist, so it changes nothing: Stripe
+     * answers that there is no such object, or 403.
+     *
+     * @param array<string, array{string, \Closure}> $access
+     * @return \Generator<string, string> check => access
+     */
+    private static function denied(array $access): \Generator
+    {
+        foreach ($access as $check => [$name, $request]) {
             try {
                 $request();
             } catch (PermissionException) {
-                return [$check, $access];
+                yield $check => $name;
             } catch (InvalidRequestException) {
             }
         }
-
-        return null;
     }
 
     /** @param array<string, bool> $checks */
