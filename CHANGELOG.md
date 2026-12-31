@@ -6,6 +6,15 @@ tags and pull requests.
 
 ## [Unreleased]
 
+### Fixed
+
+- *Check connection* works. It always failed with "Not implemented yet.", and aFina keeps the outcome as the connection's
+  status, so a Stripe connection made in the manager never became active and checking a working one stopped its
+  payments. It now asks Stripe whether the key works, is of the connection's mode, belongs to its account and has the
+  permissions that payments and refunds need. Permissions that only subscriptions need are named when missing. When
+  Stripe does not answer, only a connection whose current keys were already checked stays active.
+  A connection whose status is `error` for this reason becomes active with the next check.
+
 ### Added
 
 - A pending one-time payment is looked up at Stripe (`ReportsPaymentStatus`) when `afina:finance:recover` runs and when a

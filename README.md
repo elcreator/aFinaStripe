@@ -61,6 +61,8 @@ composer require elcreator/afinastripe
    `https://<your site>/afina/finance/webhooks/<public id of the connection>` and subscribe it to
    the events in [Webhook events](docs/webhooks.md). Paste its signing secret (`whsec_…`) into the
    connection's *Webhook signing secret* with *Edit*.
+   The connection is checked with Stripe and becomes `active`; until then it takes no payments. *Check connection*
+   repeats the check.
 4. To offer a method in sCommerce, add it from the **live** connection. Test orders automatically
    use the test connection of the same provider:
 

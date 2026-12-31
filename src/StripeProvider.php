@@ -3,7 +3,9 @@
 namespace Elcreator\aFinaStripe;
 
 use Carbon\Carbon;
+use Elcreator\aFina\Connections\Connection;
 use Elcreator\aFina\Connections\ConnectionInterface;
+use Elcreator\aFina\Connections\ConnectionRepository;
 use Elcreator\aFina\Events\Money;
 use Elcreator\aFina\Finance\Contracts\CancelsPayment;
 use Elcreator\aFina\Finance\Contracts\ChangesPriceWhenPaid;
@@ -47,6 +49,7 @@ use Elcreator\aFina\Operations\OperationContext;
 use Elcreator\aFina\Operations\OperationNotSentException;
 use Elcreator\aFina\Operations\Recovery;
 use Elcreator\aFina\Security\SecretMask;
+use Illuminate\Container\Container;
 use Stripe\ApiRequestor;
 use Stripe\Exception\ApiConnectionException;
 use Stripe\Exception\ApiErrorException;
@@ -178,9 +181,11 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
      * @param string $dashboardRefunds `cms.settings.aFinaStripe.refunds.dashboard`: DASHBOARD_WEBHOOK or DASHBOARD_MANUAL;
      *        anything else is manual, so nothing is applied that the setting did not ask for
      * @param RefundQueries|null $refunds the kernel's refunds of a payment, asked again right before an adoption; null reads the default connection
+     * @param ConnectionRepository|null $connections where health() reads the keys; null takes the kernel's from the container
      */
     public function __construct(private ?ClientInterface $http = null, private int $leaseSeconds = self::DEFAULT_LEASE_SECONDS,
-        string $dashboardRefunds = self::DASHBOARD_WEBHOOK, private ?RefundQueries $refunds = null)
+        string $dashboardRefunds = self::DASHBOARD_WEBHOOK, private ?RefundQueries $refunds = null,
+        private ?ConnectionRepository $connections = null)
     {
         $this->dashboardRefunds = $dashboardRefunds === self::DASHBOARD_WEBHOOK ? self::DASHBOARD_WEBHOOK : self::DASHBOARD_MANUAL;
     }
@@ -254,9 +259,159 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         return self::manifestDefinition();
     }
 
+    /**
+     * "Check connection": changes nothing. The key must be of the connection's mode and have the access that
+     * payments, their recovery and refunds need; the account it belongs to is compared by the kernel. A restricted key
+     * may not be allowed to read the account, and a mock answers with its own: then `account_checked` is false.
+     *
+     * Without the signing secret the check fails, because a payment would be taken and never recorded. The kernel
+     * stores a failed check as the connection's status and takes no payments then, so an answer that says nothing
+     * about the connection (a timeout, a rate limit, Stripe being down) leaves a working connection working, but only
+     * with the keys its last check accepted: the kernel stores new keys before it checks them.
+     */
     public function health(ConnectionInterface $connection): ProviderHealth
     {
-        return new ProviderHealth(false, $connection->environment(), $connection->accountKey(), [], 'Not implemented yet.');
+        $connections = $this->connections ?? Container::getInstance()->make(ConnectionRepository::class);
+        $health = $this->checkKeys($connection, $connections);
+
+        // The kernel records the outcome for whatever keys are stored by then, so a success must not be about older ones.
+        if ($health->ok && $connection instanceof Connection
+            && $connections->get($connection->id())->credentialsRevision() !== $connection->credentialsRevision()) {
+            return $health->failed('keys_unchanged', 'The keys were changed during the check. Check the connection again.');
+        }
+
+        return $health;
+    }
+
+    private function checkKeys(ConnectionInterface $connection, ConnectionRepository $connections): ProviderHealth
+    {
+        $keys = $connections->credentials($connection->id());
+        $secret = (string) ($keys['secret_key'] ?? '');
+
+        if ($secret === '') {
+            return new ProviderHealth(false, checks: ['secret_key' => false], message: 'The secret key is not entered.');
+        }
+
+        if (!preg_match('/^[sr]k_(test|live)_/', $secret, $m) || $m[1] !== $connection->environment()) {
+            return new ProviderHealth(false, checks: ['secret_key' => false],
+                message: "The secret key is not a {$connection->environment()} key, but this is a {$connection->environment()} connection.");
+        }
+
+        $checks = ['secret_key' => true];
+
+        try {
+            $client = $this->client($secret);
+            $client->checkout->sessions->all(['limit' => 1]);
+
+            $restricted = $secret[0] === 'r';
+
+            foreach ($restricted ? self::denied(self::paymentAccess($client, $m[1])) : [] as $check => $access) {
+                return self::lacksPermission($m[1], $checks, $check, $access);
+            }
+
+            $checks['checkout_sessions'] = true;
+            // A key for payments only is fine, so this is told and fails nothing.
+            $noSubscriptions = $restricted ? iterator_to_array(self::denied(self::subscriptionAccess($client))) : [];
+            $checks += array_fill_keys(array_keys($noSubscriptions), false);
+            $account = self::testApiBase($secret) === null ? $this->accountOf($client) : null;
+        } catch (PermissionException) {
+            return self::lacksPermission($m[1], $checks, 'checkout_sessions', 'read Checkout Sessions');
+        } catch (\Throwable $e) {
+            [$status, $code] = $this->classify($e, $secret);
+
+            if ($status !== OutcomeStatus::UNKNOWN) {
+                return new ProviderHealth(false, $m[1], checks: ['secret_key' => false], message: "Stripe refused the secret key ({$code}).");
+            }
+
+            $verified = $connection->status() === 'active' && self::keysVerified($connection, $connections->lastCheck($connection->id()));
+
+            return new ProviderHealth($verified, $m[1], checks: $checks + ['reachable' => false],
+                message: "Stripe did not answer the check ({$code}). " . ($verified ? 'Try again later.'
+                    : 'These keys are not verified yet, so the connection takes no payments until a check succeeds. Try again later.'));
+        }
+
+        $checks['account_checked'] = $account !== null;
+
+        if ((string) ($keys['webhook_secret'] ?? '') === '') {
+            return new ProviderHealth(false, $m[1], $account, $checks + ['webhook_secret' => false],
+                'The key works. Add the webhook in Stripe and enter its signing secret: payments are recorded from webhooks only.');
+        }
+
+        return new ProviderHealth(true, $m[1], $account, $checks + ['webhook_secret' => true], ($account === null
+            ? 'The key works. This key cannot tell its account, so compare the account ID with the Stripe Dashboard.'
+            : 'The key works and belongs to this account.')
+            . ($noSubscriptions === [] ? '' : ' It is enough for payments, but not for subscriptions: it may not ' . implode(', ', $noSubscriptions) . '.'));
+    }
+
+    /**
+     * Whether the last check accepted the keys stored now. Kernels before 0.1.81 do not record which keys a check was
+     * about; then they count as not verified.
+     *
+     * @param array<string, mixed>|null $last
+     */
+    private static function keysVerified(ConnectionInterface $connection, ?array $last): bool
+    {
+        return $connection instanceof Connection && ($last['status'] ?? null) === 'active'
+            && ($last['credentials_revision'] ?? null) === $connection->credentialsRevision();
+    }
+
+    /** @return array<string, array{string, \Closure}> what payments and refunds need: check => [access, request], see denied() */
+    private static function paymentAccess(StripeClient $client, string $mode): array
+    {
+        return [
+            'checkout_sessions' => ['write Checkout Sessions', static fn () => $client->checkout->sessions->expire("cs_{$mode}_afina_connection_check")],
+            'refunds' => ['write Refunds', static fn () => $client->refunds->update('re_afina_connection_check')],
+            'payment_intents' => ['read PaymentIntents', static fn () => $client->paymentIntents->retrieve('pi_afina_connection_check')],
+        ];
+    }
+
+    /** @return array<string, array{string, \Closure}> what only subscriptions need besides, see docs/subscriptions.md */
+    private static function subscriptionAccess(StripeClient $client): array
+    {
+        return [
+            'subscriptions' => ['write Subscriptions', static fn () => $client->subscriptions->update('sub_afina_connection_check')],
+            'subscription_schedules' => ['write Subscription Schedules', static fn () => $client->subscriptionSchedules->update('sub_sched_afina_connection_check')],
+            'prices' => ['read Prices', static fn () => $client->prices->retrieve('price_afina_connection_check')],
+            'invoices' => ['read Invoices', static fn () => $client->invoicePayments->retrieve('inpay_afina_connection_check')],
+        ];
+    }
+
+    /**
+     * The access a restricted key lacks. Each request names an object that cannot exist, so it changes nothing: Stripe
+     * answers that there is no such object, or 403.
+     *
+     * @param array<string, array{string, \Closure}> $access
+     * @return \Generator<string, string> check => access
+     */
+    private static function denied(array $access): \Generator
+    {
+        foreach ($access as $check => [$name, $request]) {
+            try {
+                $request();
+            } catch (PermissionException) {
+                yield $check => $name;
+            } catch (InvalidRequestException) {
+            }
+        }
+    }
+
+    /** @param array<string, bool> $checks */
+    private static function lacksPermission(string $mode, array $checks, string $check, string $access): ProviderHealth
+    {
+        return new ProviderHealth(false, $mode, checks: [$check => false] + $checks,
+            message: "The key may not {$access}. Give the restricted key write access to Checkout Sessions and Refunds, and read access to PaymentIntents.");
+    }
+
+    /** The account a key belongs to, or null when a restricted key may not read it. */
+    private function accountOf(StripeClient $client): ?string
+    {
+        try {
+            $id = $client->accounts->retrieve()->id;
+        } catch (PermissionException) {
+            return null;
+        }
+
+        return is_string($id) && $id !== '' ? $id : null;
     }
 
     public function checkout(SubscriptionCheckoutRequest $request): SubscriptionCheckout
