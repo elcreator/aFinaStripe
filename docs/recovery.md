@@ -33,7 +33,7 @@ the Checkout Session, and its PaymentIntent with the latest charge once the cust
 | Checkout Session at Stripe | Recorded | Time |
 |---|---|---|
 | open, also after a declined card | nothing | |
-| expired | expiry `expired:<session id>`: the payment fails, one `PaymentFailed` | `expires_at` when it is past, else the time of the lookup |
+| expired | expiry `expired:<session id>`: the payment fails, one `PaymentFailed` | `expires_at` when it is past, else the time of the lookup: the latest possible time, since Stripe does not tell when a session was expired early |
 | completed and paid by card | capture `<PaymentIntent id>` | the charge's `created` |
 | completed, a SEPA debit is processing | pending `<session id>`, no money | the time of the lookup |
 | completed, the SEPA debit failed | failure `failure:<session id>` with Stripe's code | the time of the lookup |

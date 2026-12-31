@@ -1052,7 +1052,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         if ($status === 'expired') {
             $expires = $session['expires_at'] ?? null;
 
-            // One expired early keeps the time it would have expired at, which is still to come.
+            // Stripe does not tell when a session was expired early: it keeps the planned time. Once that is past it is the latest
+            // possible time, and nearer to the real one than the lookup; while it is still to come, the lookup is.
             return [self::CHECKOUT_SETTLED, self::sessionFacts(self::EXPIRED, ['created' => is_int($expires) && $expires > 0 && $expires < $now ? $expires : $now] + $d)];
         }
 
