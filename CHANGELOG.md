@@ -8,6 +8,12 @@ tags and pull requests.
 
 ### Added
 
+- A pending one-time payment is looked up at Stripe (`ReportsPaymentStatus`) when `afina:finance:recover` runs and when a
+  customer retries a checkout: a lost webhook no longer leaves a card payment or an expired Checkout pending, and an
+  expired session is replaced by a new one. A paid SEPA debit is still recorded only by its webhook, since Stripe does not
+  say in a lookup when it succeeded. See [docs/recovery.md](docs/recovery.md#a-pending-payment).
+- An operator can cancel a pending payment (`CancelsPayment`): its open Checkout Session is expired. Money the customer
+  paid at that moment is recorded instead. See [docs/recovery.md](docs/recovery.md#canceling-a-pending-payment).
 - Settlements with aFina 0.1.85 ([docs](docs/settlements.md#a-day-that-is-not-complete)); with an older one they work as
   before:
   - An incomplete day says why in aFina's review: `permission_missing`, `report_not_ready`, `unreadable_movement` or
@@ -29,7 +35,9 @@ tags and pull requests.
 
 ### Changed
 
-- Requires aFina 0.1.78, which asks providers for lost refunds.
+- `afina:finance:recover` sends one or two requests to Stripe for each pending payment that is due. A restricted key needs
+  read access to PaymentIntents and Charges for payments the customer completed; without it webhooks record them as before.
+- Docs: money is recorded from verified webhooks and authenticated lookups, not from webhooks only.
 - Docs: one configuration reference, `docs/configuration.md`.
 - README starts with a one-sentence pitch.
 

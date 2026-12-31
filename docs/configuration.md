@@ -21,6 +21,17 @@ connection each time it runs an operation.
 
 See [Quick start](../README.md#quick-start) for the setup steps and [Webhook events](webhooks.md) for the endpoint.
 
+### Permissions of a restricted key
+
+| Stripe resource | Access | What for | Without it |
+| --- | --- | --- | --- |
+| Checkout Sessions | write | open a payment, find it again, look up a pending one, [cancel](recovery.md#canceling-a-pending-payment) an open one | no payment is opened; with read access only, a cancel changes nothing |
+| Refunds | write | [refunds](refunds.md) and their lookup | refunds are refused |
+| PaymentIntents | read | refunds; the lookup and cancel of a payment whose Checkout the customer completed | such a lookup records nothing and such a cancel changes nothing; webhooks still record the payment |
+| Charges | read | the time of a card capture found by a lookup: the PaymentIntent is read with its latest charge | the same |
+
+Subscriptions and [settlements](settlements.md#turning-it-on) need more.
+
 ## Config file
 
 Defaults are in `config/aFinaStripe.php`. A site overrides a key in its own `cms.settings.aFinaStripe` config;
@@ -44,6 +55,9 @@ Set in the process environment of the web server and of the queue worker. Restar
 | `AFINA_STRIPE_API_BASE` | URL | unset | Sends Stripe API calls to this base URL (for example stripe-mock). Applies to test keys (`sk_test_`) only, so a live key is never sent anywhere but Stripe. An invalid URL is ignored. See [Testing against stripe-mock](testing.md). |
 
 ## Kernel options this package reads
+
+How often a pending payment is looked up follows aFina's `finance.pending_poll_after_minutes` (default 10) and
+`finance.recover_max_minutes` (default 360): see [A pending payment](recovery.md#a-pending-payment).
 
 aFinaStripe also reads `cms.settings.aFina.operations.lease_seconds` (default 300) so that its recovery windows follow
 the kernel runner's lease. It is an aFina option: see the
