@@ -30,8 +30,8 @@ beforeEach(function () {
     $this->account = fn (string $id) => ['id' => $id, 'object' => 'account'];
     $this->create = fn (string $key = STRIPE_FAKE_SECRET_KEY, array $more = []) => $this->manager->create('stripe', '', 'test', '',
         ['account_id' => 'acct_new_2', 'environment' => 'test'], ['secret_key' => $key] + $more);
-    /** What a restricted key with write access gets for a session that does not exist. */
-    $this->noSession = stripeError('invalid_request_error', 'No such checkout.session', 'resource_missing');
+    /** What a restricted key with the permission gets for an object that does not exist. */
+    $this->noObject = stripeError('invalid_request_error', 'No such object', 'resource_missing');
     $this->withSecret = ['webhook_secret' => STRIPE_FAKE_WEBHOOK_SECRET];
     /** An active connection made in the manager. */
     $this->working = function (): Connection {
@@ -71,25 +71,39 @@ it('leaves a working connection active and taking payments when it is checked', 
 });
 
 it('activates with a restricted key that may not read the account, and says what was not checked', function () {
-    $this->http->reply($this->sessions)->reply($this->noSession, 404)
+    $this->http->reply($this->sessions)->reply($this->noObject, 404)->reply($this->noObject, 404)->reply($this->noObject, 404)
         ->reply(stripeError('invalid_request_error', 'The provided key does not have the required permissions.'), 403);
     $saved = ($this->create)(str_replace('sk_', 'rk_', STRIPE_FAKE_SECRET_KEY), $this->withSecret);
 
     expect($saved->connection->status())->toBe('active')
         ->and($saved->check->checks['account_checked'])->toBeFalse()
         ->and($saved->check->message)->toContain('compare the account ID')
-        ->and($this->http->requests[1]['method'])->toBe('post')
-        ->and($this->http->requests[1]['url'])->toEndWith('/v1/checkout/sessions/cs_test_afina_connection_check/expire');
+        ->and(array_map(static fn ($r) => $r['method'] . ' ' . parse_url($r['url'], PHP_URL_PATH), array_slice($this->http->requests, 1, 3)))->toBe([
+            'post /v1/checkout/sessions/cs_test_afina_connection_check/expire',
+            'post /v1/refunds/re_afina_connection_check',
+            'get /v1/payment_intents/pi_afina_connection_check',
+        ]);
 });
 
-it('refuses a restricted key that may only read Checkout Sessions', function () {
-    $this->http->reply($this->sessions)->reply(stripeError('invalid_request_error', 'No permission'), 403);
+it('refuses a restricted key that lacks a permission payments or refunds need', function (int $allowed, string $check, string $message) {
+    $this->http->reply($this->sessions);
+
+    for ($i = 0; $i < $allowed; $i++) {
+        $this->http->reply($this->noObject, 404);
+    }
+
+    $this->http->reply(stripeError('invalid_request_error', 'No permission'), 403);
     $saved = ($this->create)(str_replace('sk_', 'rk_', STRIPE_FAKE_SECRET_KEY), $this->withSecret);
 
     expect($saved->connection->status())->toBe('error')
-        ->and($saved->check->checks['checkout_sessions'])->toBeFalse()
-        ->and($saved->check->message)->toContain('may not read and write Checkout Sessions');
-});
+        ->and($saved->check->checks[$check])->toBeFalse()
+        ->and($saved->check->message)->toContain($message)
+        ->and($this->http->pending())->toBe(0);
+})->with([
+    'write Checkout Sessions' => [0, 'checkout_sessions', 'may not write Checkout Sessions'],
+    'write Refunds' => [1, 'refunds', 'may not write Refunds'],
+    'read PaymentIntents' => [2, 'payment_intents', 'may not read PaymentIntents'],
+]);
 
 it('refuses what cannot take payments', function (\Closure $replies, string $message) {
     $replies($this->http, $this->sessions);
@@ -98,7 +112,7 @@ it('refuses what cannot take payments', function (\Closure $replies, string $mes
     expect($saved->connection->status())->toBe('error')->and($saved->check->message)->toContain($message);
 })->with([
     'a key Stripe does not know' => [fn ($http) => $http->reply(stripeError('invalid_request_error', 'Invalid API Key provided'), 401), 'Stripe refused the secret key'],
-    'a key without access to Checkout Sessions' => [fn ($http) => $http->reply(stripeError('invalid_request_error', 'No permission'), 403), 'may not read and write Checkout Sessions'],
+    'a key without access to Checkout Sessions' => [fn ($http) => $http->reply(stripeError('invalid_request_error', 'No permission'), 403), 'may not read Checkout Sessions'],
     'a key of another account' => [fn ($http, $list) => $http->reply($list)->reply(['id' => 'acct_other', 'object' => 'account']), 'different account'],
 ]);
 

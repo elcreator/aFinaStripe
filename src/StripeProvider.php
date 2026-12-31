@@ -234,8 +234,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     }
 
     /**
-     * "Check connection": changes nothing. The key must be of the connection's mode and may list and write Checkout
-     * Sessions, which every payment and its recovery need; the account it belongs to is compared by the kernel. A restricted key
+     * "Check connection": changes nothing. The key must be of the connection's mode and have the access that
+     * payments, their recovery and refunds need; the account it belongs to is compared by the kernel. A restricted key
      * may not be allowed to read the account, and a mock answers with its own: then `account_checked` is false.
      *
      * Without the signing secret the check fails, because a payment would be taken and never recorded. The kernel
@@ -264,15 +264,14 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             $client = $this->client($secret);
             $client->checkout->sessions->all(['limit' => 1]);
 
-            if ($secret[0] === 'r') {
-                $this->assertWritesSessions($client, $m[1]);
+            if ($secret[0] === 'r' && ($missing = self::missingPermission($client, $m[1])) !== null) {
+                return self::lacksPermission($m[1], $checks, ...$missing);
             }
 
             $checks['checkout_sessions'] = true;
             $account = self::testApiBase($secret) === null ? $this->accountOf($client) : null;
         } catch (PermissionException) {
-            return new ProviderHealth(false, $m[1], checks: $checks + ['checkout_sessions' => false],
-                message: 'The key may not read and write Checkout Sessions. Give the restricted key write access to Checkout Sessions and Refunds, and read access to PaymentIntents.');
+            return self::lacksPermission($m[1], $checks, 'checkout_sessions', 'read Checkout Sessions');
         } catch (\Throwable $e) {
             [$status, $code] = $this->classify($e, $secret);
 
@@ -312,17 +311,36 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     }
 
     /**
-     * Listing proves read access only. Expiring a session that cannot exist needs write access and changes nothing:
-     * Stripe answers that there is no such session, or 403.
+     * The first permission a restricted key lacks, as [check, what the key may not do], or null. Each request names an
+     * object that cannot exist, so it changes nothing: Stripe answers that there is no such object, or 403.
      *
-     * @throws PermissionException
+     * @return array{string, string}|null
      */
-    private function assertWritesSessions(StripeClient $client, string $mode): void
+    private static function missingPermission(StripeClient $client, string $mode): ?array
     {
-        try {
-            $client->checkout->sessions->expire("cs_{$mode}_afina_connection_check");
-        } catch (InvalidRequestException) {
+        $probes = [
+            ['checkout_sessions', 'write Checkout Sessions', static fn () => $client->checkout->sessions->expire("cs_{$mode}_afina_connection_check")],
+            ['refunds', 'write Refunds', static fn () => $client->refunds->update('re_afina_connection_check')],
+            ['payment_intents', 'read PaymentIntents', static fn () => $client->paymentIntents->retrieve('pi_afina_connection_check')],
+        ];
+
+        foreach ($probes as [$check, $access, $request]) {
+            try {
+                $request();
+            } catch (PermissionException) {
+                return [$check, $access];
+            } catch (InvalidRequestException) {
+            }
         }
+
+        return null;
+    }
+
+    /** @param array<string, bool> $checks */
+    private static function lacksPermission(string $mode, array $checks, string $check, string $access): ProviderHealth
+    {
+        return new ProviderHealth(false, $mode, checks: [$check => false] + $checks,
+            message: "The key may not {$access}. Give the restricted key write access to Checkout Sessions and Refunds, and read access to PaymentIntents.");
     }
 
     /** The account a key belongs to, or null when a restricted key may not read it. */
