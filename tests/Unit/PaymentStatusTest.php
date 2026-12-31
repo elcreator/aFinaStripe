@@ -20,18 +20,19 @@ afterEach(function () {
     Carbon::setTestNow();
 });
 
-/** Queues what Stripe answers to the lookup of a payment in the state $kind. */
-function statusReplies(string $kind, string $session, string $payment, string $method): void
+/** Queues what Stripe answers to the lookup of a payment in the state $kind; $meanwhile runs while the session is read. */
+function statusReplies(string $kind, string $session, string $payment, string $method, ?Closure $meanwhile = null): void
 {
-    $http = stripeFinanceHttp();
-    $over = ['allowed_payment_method_types' => [$method]];
+    [$status, $paid, $intent] = ['capture' => ['complete', 'paid', 'succeeded'], 'pending' => ['complete', 'unpaid', 'processing'],
+        'failure' => ['complete', 'unpaid', 'requires_payment_method'], 'expired' => ['expired', 'unpaid', null]][$kind];
+    $body = stripeStateSession($session, $payment, $status, ['allowed_payment_method_types' => [$method], 'payment_status' => $paid]);
 
-    match ($kind) {
-        'capture' => $http->reply(stripeStateSession($session, $payment, 'complete', $over))->reply(stripeStateIntent('succeeded', $method)),
-        'pending' => $http->reply(stripeStateSession($session, $payment, 'complete', $over + ['payment_status' => 'unpaid']))->reply(stripeStateIntent('processing', $method)),
-        'failure' => $http->reply(stripeStateSession($session, $payment, 'complete', $over + ['payment_status' => 'unpaid']))->reply(stripeStateIntent('requires_payment_method', $method)),
-        'expired' => $http->reply(stripeStateSession($session, $payment, 'expired', $over)),
-    };
+    stripeFinanceHttp()->replyUsing(function () use ($meanwhile, $body) {
+        $meanwhile === null ?: $meanwhile();
+
+        return $body;
+    });
+    $intent === null ?: stripeFinanceHttp()->reply(stripeStateIntent($intent, $method));
 }
 
 dataset('states', [
@@ -60,36 +61,30 @@ it('gives the fact the webhook of the same state gives', function (string $kind,
         ->and(json_encode($facts[0]->toArray()))->not->toContain(STRIPE_FIN_PII_NAME);
 })->with('states');
 
-it('records a state once, whichever of its webhook and lookup comes first', function (string $kind, string $method) {
-    [$first, $cs1] = stripeFinancePay('1011', 12500, $method);
-    expect(stripeStateNotify($kind, $cs1, $first, $method))->toBe('accepted');
-    statusReplies($kind, $cs1, $first, $method);
-    stripeStatePoll();
-    // A final state is not asked about; the pending one changes nothing the second time.
-    expect($this->http->pending())->toBe($kind === 'pending' ? 0 : ($kind === 'expired' ? 1 : 2));
+it('records a state once, whichever of its webhook and lookup is applied first', function (string $kind, string $method, FactKind $_, string $first) {
+    [$pay, $cs] = stripeFinancePay('1011', 12500, $method);
 
-    $this->http = new FakeStripeHttp();
-    (new ReflectionProperty(StripeProvider::class, 'http'))->setValue($this->provider, $this->http);
-    [$second, $cs2] = stripeFinancePay('1012', 12500, $method);
-
-    if ($kind === 'capture') {
-        DB::table('afina_transactions')->update(['provider_fact_id' => 'pi_3FakeOther']); // the fixture's one intent id
+    if ($first === 'webhook') {
+        // The webhook commits while Stripe answers the lookup, whose fact is then applied second.
+        statusReplies($kind, $cs, $pay, $method, fn () => expect(stripeStateNotify($kind, $cs, $pay, $method))->toBe('accepted'));
+        expect(stripeStatePoll())->toBe(0);
+    } else {
+        statusReplies($kind, $cs, $pay, $method);
+        expect(stripeStatePoll())->toBe(1)
+            ->and(stripeStateNotify($kind, $cs, $pay, $method))->toBe('accepted');
     }
 
-    DB::table('afina_payments')->where('uuid', $first)->update(['poll_next_at' => '2027-12-31 00:00:00']);
-    statusReplies($kind, $cs2, $second, $method);
-    expect(stripeStatePoll())->toBe(1)
-        ->and(stripeStateNotify($kind, $cs2, $second, $method))->toBe('accepted');
+    $row = stripeFinancePayment($pay);
 
-    foreach ([$first, $second] as $pay) {
-        $row = stripeFinancePayment($pay);
-        expect($row->status)->toBe(['capture' => PaymentStatus::CAPTURED, 'pending' => PaymentStatus::PENDING][$kind] ?? PaymentStatus::FAILED)
-            ->and(DB::table('afina_transactions')->where('payment_id', $row->id)->count())->toBe($kind === 'capture' ? 1 : 0)
-            ->and(array_filter(stripeStateFailures(), static fn ($e) => $e['payment_id'] === $pay))->toHaveCount(in_array($kind, ['expired', 'failure'], true) ? 1 : 0);
-    }
-
-    expect(stripeCaptures())->toHaveCount($kind === 'capture' ? 2 : 0);
-})->with('states');
+    expect($this->http->pending())->toBe(0)
+        ->and($row->status)->toBe(['capture' => PaymentStatus::CAPTURED, 'pending' => PaymentStatus::PENDING][$kind] ?? PaymentStatus::FAILED)
+        ->and($row->capture_error)->toBeNull()
+        ->and((int) $row->captured_minor)->toBe($kind === 'capture' ? 12500 : 0)
+        ->and(DB::table('afina_transactions')->count())->toBe($kind === 'capture' ? 1 : 0)
+        ->and(stripeCaptures())->toHaveCount($kind === 'capture' ? 1 : 0)
+        ->and(stripeStateFailures())->toHaveCount(in_array($kind, ['expired', 'failure'], true) ? 1 : 0)
+        ->and(DB::table('afina_finance_webhook_receipts')->pluck('status')->all())->toBe(['done']);
+})->with('states')->with(['webhook', 'lookup']);
 
 it('takes the time of a card capture from its charge and of an expiry from expires_at once it is past', function () {
     [$pay, $cs] = stripeFinancePay();
