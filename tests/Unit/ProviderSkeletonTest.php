@@ -125,7 +125,8 @@ it('keeps secrets out of masked output, health and notifications', function () {
         'webhook_secret' => STRIPE_FAKE_WEBHOOK_SECRET,
     ]);
 
-    $health = (new StripeProvider())->health($connection);
+    $http = (new FakeStripeHttp())->reply(stripeError('invalid_request_error', 'Invalid API Key provided: ' . STRIPE_FAKE_SECRET_KEY), 401);
+    $health = (new StripeProvider($http, connections: $repo))->health($connection);
     $dump = json_encode([$connection->toArray(), $health->toArray()]);
     $masked = SecretMask::fields($repo->credentials($connection->id()), StripeProvider::SECRET_FIELDS);
 
