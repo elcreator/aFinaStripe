@@ -176,6 +176,20 @@ it('does not keep a connection active with new keys Stripe did not answer about'
     expect($this->manager->test($connection->id())->connection->status())->toBe('active');
 });
 
+it('does not activate keys entered while the old ones were being checked', function () {
+    $connection = ($this->working)();
+    $repo = \Illuminate\Container\Container::getInstance()->make(ConnectionRepository::class);
+    $this->http->reply($this->sessions)->replyUsing(function () use ($repo, $connection) {
+        $repo->replaceCredentials($connection->id(), $repo->get($connection->id())->credentialsRevision(), ['secret_key' => STRIPE_FAKE_SECRET_KEY . 'new']);
+
+        return ($this->account)('acct_new_2');
+    });
+    $checked = $this->manager->test($connection->id());
+
+    expect($checked->connection->status())->toBe('error')
+        ->and($checked->check->message)->toContain('changed during the check');
+});
+
 it('stays active through several checks without an answer', function () {
     $connection = ($this->working)();
     $this->http->timeout()->timeout();

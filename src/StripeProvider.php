@@ -246,6 +246,19 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     public function health(ConnectionInterface $connection): ProviderHealth
     {
         $connections = $this->connections ?? Container::getInstance()->make(ConnectionRepository::class);
+        $health = $this->checkKeys($connection, $connections);
+
+        // The kernel records the outcome for whatever keys are stored by then, so a success must not be about older ones.
+        if ($health->ok && $connection instanceof Connection
+            && $connections->get($connection->id())->credentialsRevision() !== $connection->credentialsRevision()) {
+            return $health->failed('keys_unchanged', 'The keys were changed during the check. Check the connection again.');
+        }
+
+        return $health;
+    }
+
+    private function checkKeys(ConnectionInterface $connection, ConnectionRepository $connections): ProviderHealth
+    {
         $keys = $connections->credentials($connection->id());
         $secret = (string) ($keys['secret_key'] ?? '');
 
