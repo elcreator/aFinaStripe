@@ -105,14 +105,14 @@ it('pins the Stripe SDK major and API version', function () {
     }
 });
 
-it('requires the aFina kernel that looks refunds up through ReportsRefunds (0.1.78 or later), still taking the dev-main path checkout', function () {
+it('requires the aFina kernel that guards who may cancel a payment (0.1.98 or later), still taking the dev-main path checkout', function () {
     $composer = json_decode(file_get_contents(dirname(__DIR__, 2) . '/composer.json'), true);
     $constraint = $composer['require']['elcreator/afina'];
 
-    expect(\Composer\Semver\Semver::satisfies('0.1.77', $constraint))->toBeFalse()
-        ->and(\Composer\Semver\Semver::satisfies('0.1.77.0', $constraint))->toBeFalse()
-        ->and(\Composer\Semver\Semver::satisfies('0.1.78', $constraint))->toBeTrue()
-        ->and(\Composer\Semver\Semver::satisfies('0.1.90', $constraint))->toBeTrue()
+    expect(\Composer\Semver\Semver::satisfies('0.1.97', $constraint))->toBeFalse()
+        ->and(\Composer\Semver\Semver::satisfies('0.1.97.0', $constraint))->toBeFalse()
+        ->and(\Composer\Semver\Semver::satisfies('0.1.98', $constraint))->toBeTrue()
+        ->and(\Composer\Semver\Semver::satisfies('0.1.99', $constraint))->toBeTrue()
         ->and(\Composer\Semver\Semver::satisfies('0.2.0', $constraint))->toBeFalse()
         ->and(\Composer\Semver\Semver::satisfies('dev-main', $constraint))->toBeTrue();
 });
