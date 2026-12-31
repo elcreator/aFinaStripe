@@ -7,20 +7,24 @@ use Elcreator\aFina\Connections\Connection;
 use Elcreator\aFina\Connections\ConnectionInterface;
 use Elcreator\aFina\Connections\ConnectionRepository;
 use Elcreator\aFina\Events\Money;
+use Elcreator\aFina\Finance\Contracts\CancelsPayment;
 use Elcreator\aFina\Finance\Contracts\ChangesPriceWhenPaid;
 use Elcreator\aFina\Finance\Contracts\ExpiresCheckout;
 use Elcreator\aFina\Finance\Contracts\PaymentProviderInterface;
 use Elcreator\aFina\Finance\Contracts\RecoversCreate;
 use Elcreator\aFina\Finance\Contracts\RecurringProvider;
 use Elcreator\aFina\Finance\Contracts\Refundable;
+use Elcreator\aFina\Finance\Contracts\ReportsPaymentStatus;
 use Elcreator\aFina\Finance\Contracts\ReportsRefunds;
 use Elcreator\aFina\Finance\Contracts\WebhookPaymentProvider;
 use Elcreator\aFina\Finance\Data\CheckoutExpiryRequest;
 use Elcreator\aFina\Finance\Data\ExecutionContext;
 use Elcreator\aFina\Finance\Data\FactKind;
 use Elcreator\aFina\Finance\Data\OutcomeStatus;
+use Elcreator\aFina\Finance\Data\PaymentCancelResult;
 use Elcreator\aFina\Finance\Data\PaymentRequest;
 use Elcreator\aFina\Finance\Data\PaymentResult;
+use Elcreator\aFina\Finance\Data\PaymentStatusRequest;
 use Elcreator\aFina\Finance\Data\ProviderFact;
 use Elcreator\aFina\Finance\Data\ProviderFacts;
 use Elcreator\aFina\Finance\Data\ProviderHealth;
@@ -42,12 +46,14 @@ use Elcreator\aFina\Finance\Refunds\RefundQueries;
 use Elcreator\aFina\Finance\Refunds\RefundStatus;
 use Elcreator\aFina\Finance\Webhooks\WebhookVerificationException;
 use Elcreator\aFina\Operations\OperationContext;
+use Elcreator\aFina\Operations\OperationNotSentException;
 use Elcreator\aFina\Operations\Recovery;
 use Elcreator\aFina\Security\SecretMask;
 use Illuminate\Container\Container;
 use Stripe\ApiRequestor;
 use Stripe\Exception\ApiConnectionException;
 use Stripe\Exception\ApiErrorException;
+use Stripe\Exception\AuthenticationException;
 use Stripe\Exception\IdempotencyException;
 use Stripe\Exception\InvalidRequestException;
 use Stripe\Exception\PermissionException;
@@ -64,10 +70,11 @@ use Stripe\WebhookSignature;
  * recovery() read it back. refund() returns captured money through the Refunds API and
  * findRefund() looks a refund up again; refundsOf() lists a payment's refunds. Subscriptions are Stripe Billing (StripeBilling for the
  * calls, StripeBillingEvents for their webhooks). Webhook handling is verified and normalized here.
- * Captures come only from verified webhooks.
+ * paymentStatus() reads what became of a pending one-time payment and cancelPayment() ends an open one.
+ * Money is recorded only from verified webhooks and authenticated lookups.
  */
 final class StripeProvider implements PaymentProviderInterface, WebhookPaymentProvider, RecoversCreate, Refundable, RecurringProvider,
-    ExpiresCheckout, ChangesPriceWhenPaid, ReportsRefunds
+    ExpiresCheckout, ChangesPriceWhenPaid, ReportsRefunds, ReportsPaymentStatus, CancelsPayment
 {
     public const ID = 'stripe';
 
@@ -102,7 +109,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     private const DELAYED_METHODS = ['sepa_debit'];
 
     private const SESSION_EVENTS = [
-        'checkout.session.completed',
+        self::COMPLETED,
         'checkout.session.async_payment_succeeded',
         'checkout.session.async_payment_failed',
         'checkout.session.expired',
@@ -111,6 +118,24 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
     private const ASYNC_FAILED = 'checkout.session.async_payment_failed';
 
     private const EXPIRED = 'checkout.session.expired';
+
+    private const COMPLETED = 'checkout.session.completed';
+
+    /**
+     * What checkoutState() found when the session gives no final fact; also the code of a cancel that is not sent for it.
+     * Only CHECKOUT_OPEN may be expired.
+     */
+    private const CHECKOUT_OPEN = 'checkout_open';
+
+    private const CHECKOUT_SETTLED = 'checkout_settled';
+
+    private const CHECKOUT_PROCESSING = 'payment_processing';
+
+    private const CHECKOUT_DELAYED_PAID = 'delayed_payment_awaits_webhook';
+
+    private const CHECKOUT_MISMATCH = 'checkout_mismatch';
+
+    private const CHECKOUT_UNCLEAR = 'checkout_unclear';
 
     private const INTENT_SUCCEEDED = 'payment_intent.succeeded';
 
@@ -198,7 +223,8 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             ]),
             paymentMethods: array_keys(self::METHODS),
             methodCurrencies: self::METHODS,
-            // query is a provider method for recovery; no separate capture or cancel.
+            // query is a provider method for recovery; no separate capture. Status lookups and the cancel of a payment are
+            // contracts (ReportsPaymentStatus, CancelsPayment), not capabilities.
             // Refunds, partial ones included, for every method (card and sepa_debit).
             // Subscriptions through Stripe Billing: Stripe charges, renews and retries, and applies scheduled price changes.
             capabilities: [ProviderManifest::CAPABILITY_CREATE, ProviderManifest::CAPABILITY_WEBHOOKS, ProviderManifest::CAPABILITY_REFUND,
@@ -527,7 +553,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
     /**
      * Read-only status of a Checkout Session (cs_) or PaymentIntent (pi_). It is evidence
-     * for recovery and reconciliation; the ledger moves only on verified webhook facts.
+     * for recovery and reconciliation; the ledger moves only on the facts of webhooks and of paymentStatus().
      */
     public function query(ScopedCredentials $credentials, string $remoteId): PaymentResult
     {
@@ -899,6 +925,197 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         }
 
         return new ProviderFacts(...array_values(array_filter($facts)));
+    }
+
+    /**
+     * What Stripe holds for a pending one-time payment, as the fact its webhook gives: a card CAPTURE, PENDING, EXPIRED
+     * or FAILURE. No facts while the session is open (a declined card included), for anything that is not this
+     * payment's own Checkout Session, for a 404, and for a paid SEPA Direct Debit: Stripe does not say there when the
+     * debit succeeded, so its webhook records it. Any other error throws, and aFina asks again later.
+     */
+    public function paymentStatus(PaymentStatusRequest $request): ProviderFacts
+    {
+        $secret = '';
+
+        try {
+            $secret = (string) $request->credentials->get('secret_key');
+
+            return $this->checkoutState($request, $secret)[1];
+        } catch (\Throwable $e) {
+            if ($e instanceof InvalidRequestException && $e->getHttpStatus() === 404) {
+                return ProviderFacts::none();
+            }
+
+            // Not chained: a previous exception's trace could carry the key.
+            throw new \RuntimeException('Stripe did not report the status of a payment: ' . $this->errorCode($e, $secret));
+        }
+    }
+
+    /**
+     * Expires the payment's open Checkout Session, so nobody can pay it any more. The session is read first, and whatever
+     * is known to have changed nothing at Stripe is OperationNotSentException with a code, so the cancel can be tried
+     * again: a refused or failed read, money on its way, a refusal of the expire. Only an expire that may have
+     * landed is unknown(); aFina never sends that one again.
+     */
+    public function cancelPayment(PaymentStatusRequest $request, string $idempotencyKey): PaymentCancelResult
+    {
+        $secret = '';
+
+        try {
+            $secret = (string) $request->credentials->get('secret_key');
+            [$state, $facts] = $this->checkoutState($request, $secret);
+        } catch (\Throwable $e) {
+            throw new OperationNotSentException($this->errorCode($e, $secret));
+        }
+
+        if ($state !== self::CHECKOUT_OPEN) {
+            return self::closedCheckout($state, $facts);
+        }
+
+        try {
+            $client = $this->client($secret);
+            $session = $client->checkout->sessions->expire((string) $request->payment->remotePaymentId, [],
+                ['idempotency_key' => self::stripeIdempotencyKey($idempotencyKey)])->toArray();
+            $facts = ($session['status'] ?? null) === 'expired' ? $this->sessionState($client, $request, $session)[1]->facts : [];
+
+            return $facts === [] ? PaymentCancelResult::unknown() : PaymentCancelResult::canceled(...$facts);
+        } catch (PermissionException | AuthenticationException | RateLimitException $e) {
+            // Stripe turned the request away before it did anything.
+            throw new OperationNotSentException($this->errorCode($e, $secret));
+        } catch (InvalidRequestException) {
+            // Not open any more (the customer paid at that moment, or it expired): Stripe changed nothing, so look again.
+        } catch (\Throwable) {
+            return PaymentCancelResult::unknown();
+        }
+
+        try {
+            [$state, $facts] = $this->checkoutState($request, $secret);
+        } catch (\Throwable $e) {
+            throw new OperationNotSentException($this->errorCode($e, $secret));
+        }
+
+        return self::closedCheckout($state, $facts);
+    }
+
+    /** The cancel answer of a session that this cancel did not expire; not sent when its state is not final. */
+    private static function closedCheckout(string $state, ProviderFacts $facts): PaymentCancelResult
+    {
+        if ($state !== self::CHECKOUT_SETTLED) {
+            throw new OperationNotSentException($state);
+        }
+
+        return $facts->facts[0]->kind === FactKind::EXPIRED ? PaymentCancelResult::canceled(...$facts->facts) : PaymentCancelResult::alreadyFinal(...$facts->facts);
+    }
+
+    /**
+     * Reads the payment's Checkout Session. Nothing is requested when the key, account or remote id cannot be the
+     * payment's.
+     *
+     * @return array{string, ProviderFacts} CHECKOUT_SETTLED with its one final fact, another CHECKOUT_* state, or the
+     *         code of accessRejection()
+     */
+    private function checkoutState(PaymentStatusRequest $request, string $secret): array
+    {
+        $id = (string) $request->payment->remotePaymentId;
+        $rejection = self::accessRejection($request->connection, $request->context, $secret)
+            ?? ($request->payment->connectionId === $request->connection->id() ? null : 'account_mismatch')
+            ?? (preg_match('/^cs_(test|live)_[A-Za-z0-9_]{1,180}$/D', $id) ? null : 'unsupported_remote_id');
+
+        if ($rejection !== null) {
+            return [$rejection, ProviderFacts::none()];
+        }
+
+        $client = $this->client($secret);
+
+        return $this->sessionState($client, $request, $client->checkout->sessions->retrieve($id)->toArray());
+    }
+
+    /**
+     * A session as its state and fact. The PaymentIntent and its charge are read only once the customer completed the
+     * session, so an open or expired one needs no permission beyond Checkout Sessions.
+     *
+     * @return array{string, ProviderFacts}
+     */
+    private function sessionState(StripeClient $client, PaymentStatusRequest $request, array $session): array
+    {
+        $now = Carbon::now()->getTimestamp();
+        $live = $request->context->environment === 'live';
+        $d = self::minimalData(self::COMPLETED, $session, $now);
+
+        if (($d['session'] ?? null) !== $request->payment->remotePaymentId || ($d['mode'] ?? null) !== 'payment'
+            || ($d['payment_ref'] ?? null) !== $request->payment->id || ($session['livemode'] ?? null) !== $live) {
+            return [self::CHECKOUT_MISMATCH, ProviderFacts::none()];
+        }
+
+        $status = $session['status'] ?? null;
+
+        if ($status === 'expired') {
+            $expires = $session['expires_at'] ?? null;
+
+            // Stripe does not tell when a session was expired early: it keeps the planned time. Once that is past it is the latest
+            // possible time, and nearer to the real one than the lookup; while it is still to come, the lookup is.
+            return [self::CHECKOUT_SETTLED, self::sessionFacts(self::EXPIRED, ['created' => is_int($expires) && $expires > 0 && $expires < $now ? $expires : $now] + $d)];
+        }
+
+        if ($status !== 'complete' || !isset($d['payment_intent'])) {
+            return [$status === 'open' ? self::CHECKOUT_OPEN : self::CHECKOUT_UNCLEAR, ProviderFacts::none()];
+        }
+
+        $intent = $client->paymentIntents->retrieve($d['payment_intent'], ['expand' => ['latest_charge']])->toArray();
+
+        if (($intent['id'] ?? null) !== $d['payment_intent'] || ($intent['livemode'] ?? null) !== $live) {
+            return [self::CHECKOUT_MISMATCH, ProviderFacts::none()];
+        }
+
+        $charge = is_array($intent['latest_charge'] ?? null) ? $intent['latest_charge'] : [];
+        $methods = [$d['method'] ?? null, self::singleMethod($intent), $charge['payment_method_details']['type'] ?? null, $request->payment->methodCode];
+        $delayed = array_intersect(self::DELAYED_METHODS, $methods) !== [];
+        $paid = ($d['payment_status'] ?? null) === 'paid';
+        $succeeded = ($intent['status'] ?? null) === 'succeeded';
+
+        // A debit may also succeed between the two reads. Neither object says when it did, and that is an accounting date.
+        if ($delayed && ($paid || $succeeded)) {
+            return [self::CHECKOUT_DELAYED_PAID, ProviderFacts::none()];
+        }
+
+        if ($paid) {
+            $at = $charge['created'] ?? null;
+
+            if (!$succeeded || !in_array('card', $methods, true) || ($charge['status'] ?? null) !== 'succeeded' || !is_int($at) || $at <= 0) {
+                return [self::CHECKOUT_UNCLEAR, ProviderFacts::none()];
+            }
+
+            try {
+                return [self::CHECKOUT_SETTLED, self::sessionFacts(self::COMPLETED, ['created' => $at] + $d)];
+            } catch (FinanceException) {
+                return [self::CHECKOUT_UNCLEAR, ProviderFacts::none()]; // an amount aFina cannot represent
+            }
+        }
+
+        if (($d['payment_status'] ?? null) === 'unpaid' && ($intent['status'] ?? null) === 'processing') {
+            return [self::CHECKOUT_PROCESSING, self::sessionFacts(self::COMPLETED, $d)];
+        }
+
+        if ($delayed && ($d['payment_status'] ?? null) === 'unpaid' && ($intent['status'] ?? null) === 'requires_payment_method'
+            && is_array($intent['last_payment_error'] ?? null)) {
+            return [self::CHECKOUT_SETTLED, self::sessionFacts(self::ASYNC_FAILED, ['reason' => self::reasonOf($intent['last_payment_error'])] + $d)];
+        }
+
+        return [self::CHECKOUT_UNCLEAR, ProviderFacts::none()];
+    }
+
+    /** A safe code of an error: never Stripe's message, which may carry the key. */
+    private function errorCode(\Throwable $e, string $secret): string
+    {
+        if ($e instanceof PermissionException || $e instanceof AuthenticationException) {
+            return $e instanceof PermissionException ? 'permission_missing' : 'key_refused';
+        }
+
+        try {
+            return $this->classify($e, $secret)[1];
+        } catch (\Throwable) {
+            return 'unexpected_error';
+        }
     }
 
     /** Last second at which Stripe may record an attempt sent at $sentAt within the operation's lease. */
@@ -1367,8 +1584,14 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
             return ProviderFacts::none();
         }
 
-        if ($notification->eventType === self::ASYNC_FAILED || $notification->eventType === self::EXPIRED) {
-            $kind = $notification->eventType === self::EXPIRED ? FactKind::EXPIRED : FactKind::FAILURE;
+        return self::sessionFacts($notification->eventType, $d);
+    }
+
+    /** The fact of a Checkout Session event, or of the same state read by checkoutState(). */
+    private static function sessionFacts(string $type, array $d): ProviderFacts
+    {
+        if ($type === self::ASYNC_FAILED || $type === self::EXPIRED) {
+            $kind = $type === self::EXPIRED ? FactKind::EXPIRED : FactKind::FAILURE;
 
             return new ProviderFacts(new ProviderFact($kind, $kind->value . ':' . $d['session'], $d['session'],
                 is_string($d['payment_ref'] ?? null) ? $d['payment_ref'] : null, null,
@@ -1376,10 +1599,10 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
                     'checkout_session' => $d['session'],
                     'payment_intent' => $d['payment_intent'] ?? null,
                     'payment_status' => $d['payment_status'] ?? null,
-                ], static fn ($v) => $v !== null)));
+                ], static fn ($v) => $v !== null), (string) ($d['reason'] ?? '')));
         }
 
-        $paid = $notification->eventType === 'checkout.session.async_payment_succeeded'
+        $paid = $type === 'checkout.session.async_payment_succeeded'
             || in_array($d['payment_status'] ?? '', ['paid', 'no_payment_required'], true);
         $intent = $d['payment_intent'] ?? null;
         $ref = is_string($d['payment_ref'] ?? null) ? $d['payment_ref'] : null;
@@ -1393,7 +1616,7 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
 
         if (!$paid) {
             // Delayed method: the session completed but money has not moved yet.
-            return $notification->eventType === 'checkout.session.completed'
+            return $type === self::COMPLETED
                 ? new ProviderFacts(new ProviderFact(FactKind::PENDING, $d['session'], $d['session'], $ref, null, $at, $method, $evidence))
                 : ProviderFacts::none();
         }

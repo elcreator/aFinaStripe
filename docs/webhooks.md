@@ -2,6 +2,9 @@
 
 Back to the [README](../README.md).
 
+Money is recorded only from these verified events and from authenticated lookups: of a refund, and of a
+[pending payment](recovery.md#a-pending-payment) whose event was lost. A lookup gives the ids below, so nothing is recorded twice.
+
 Subscribe the endpoint to these events:
 
 | Stripe event | Result |
@@ -31,6 +34,8 @@ one `PaymentFailed` (outcome `failure` or `expired`). A bounced SEPA debit repor
 the other changes nothing. A captured payment, or one whose create is still unknown, stays as it
 is. Only the failure code is kept from a failed PaymentIntent, never its message or the payer's
 details. Paying again after a failure opens a new Checkout Session under the next attempt key.
+When an operator [cancels a pending payment](recovery.md#canceling-a-pending-payment), Stripe also sends `checkout.session.expired`;
+it is the same expiry, recorded once.
 An expired Checkout never counts toward aFina's failed attempts limit, so abandoned sessions
 never lock an order; only declines and refused creates do.
 

@@ -1,8 +1,8 @@
 # aFinaStripe
 
 aFinaStripe helps Evolution CMS shop owners take card and SEPA Direct Debit payments, and refund and subscribe them, without card data
-touching their server, by opening hosted Stripe Checkout Sessions and recording money only from verified Stripe webhooks through
-the [aFina](https://github.com/elcreator/aFina) Finance layer.
+touching their server, by opening hosted Stripe Checkout Sessions and recording money only from verified Stripe webhooks and authenticated
+lookups through the [aFina](https://github.com/elcreator/aFina) Finance layer.
 
 ## Features
 
@@ -19,6 +19,8 @@ the [aFina](https://github.com/elcreator/aFina) Finance layer.
   and one aFina payment per paid invoice, so each period can be refunded on its own. Trials, upgrades
   that apply only once paid, and closing an open subscription Checkout early.
 - Recovery after a timed-out create or refund without ever opening a second session or refund.
+- A pending payment whose webhook was lost is [looked up at Stripe](docs/recovery.md#a-pending-payment), and an operator
+  can [cancel](docs/recovery.md#canceling-a-pending-payment) one that is still open, so the customer can pay another way.
 - Optional [settlements](docs/settlements.md): what moved the Stripe balance (charges, fees, refunds, disputes, reserves,
   payouts), so that aFina can reconcile it to the cent. Off by default, since it needs more permissions.
 - Only opaque references go to Stripe, never the customer's address or the manager's note;
@@ -29,7 +31,7 @@ the [aFina](https://github.com/elcreator/aFina) Finance layer.
 
 - PHP 8.3+ with `ext-json`
 - Evolution CMS 3.5.9+
-- aFina (`elcreator/afina`) 0.1.78 or later with its Finance layer, and the CMS scheduler running
+- aFina (`elcreator/afina`) 0.1.98 or later with its Finance layer, and the CMS scheduler running
   every minute (see aFina's "Scheduled tasks" in its operations docs)
 - A Stripe account
 - Optional: sCommerce, to offer the methods at checkout
@@ -49,7 +51,8 @@ composer require elcreator/afinastripe
 
 1. In the Stripe Dashboard, take your account ID (`acct_…`) and a secret or restricted API key
    for each mode (`sk_test_…`, `sk_live_…`). A restricted key needs write access to Checkout Sessions
-   (payments and their recovery) and to Refunds, and read access to PaymentIntents. Settlements, which are off by
+   (payments, their recovery and cancel) and to Refunds, and read access to PaymentIntents and Charges
+   ([what each is for](docs/configuration.md#permissions-of-a-restricted-key)). Settlements, which are off by
    default, need [three more](docs/settlements.md#turning-it-on).
 2. In the EVO manager, open Modules > aFina > Connections > *Add connection*, pick Stripe and enter
    the secret key, the account ID and the environment. *Webhook signing secret* is entered in
@@ -101,7 +104,8 @@ listeners of its own, so aFina's erasure and export still cover everything it st
 - [Refunds](docs/refunds.md): full and partial refunds, pending refunds, recovery, Dashboard refunds.
 - [Subscriptions](docs/subscriptions.md): Stripe Billing calls, prices, webhooks and refunds of one period.
 - [Settlements](docs/settlements.md): balance, fees and payouts for aFina's reconciliation; permissions and limits.
-- [A create that timed out](docs/recovery.md): how a lost Checkout Session is found again.
+- [Recovery and cancel](docs/recovery.md): a create that timed out, a pending payment whose webhook was lost, and
+  canceling an open payment.
 - [Testing against stripe-mock](docs/testing.md): running the suite without Stripe.
 - [Videos](docs/videos.md): checkout and payments on a real shop.
 - [Changelog](CHANGELOG.md): what changed in each release.
