@@ -11,6 +11,7 @@ use Elcreator\aFina\Finance\Data\ExecutionContext;
 use Elcreator\aFina\Finance\Payments\InitiatedPayment;
 use Elcreator\aFina\Finance\Payments\PaymentInitiation;
 use Elcreator\aFina\Finance\Payments\PaymentInitiator;
+use Elcreator\aFina\Finance\Payments\PendingPayments;
 use Elcreator\aFina\Finance\ProviderRegistry;
 use Elcreator\aFina\Finance\Webhooks\WebhookReceiver;
 use Elcreator\aFina\Finance\Webhooks\WebhookResponse;
@@ -40,6 +41,9 @@ function stripeFinanceBoot(): Container
     $app->singleton(EventPublisher::class, static fn ($app) => new OutboxPublisher($app->make(SubscriptionRegistry::class), 'local'));
     $app->singleton(OperationRunner::class, static fn () => new DatabaseOperationRunner(60));
     $app->singleton(ProviderRegistry::class);
+    // As FinanceServiceProvider wires it: a retried checkout asks the provider about its pending payment.
+    $app->singleton(PaymentInitiator::class, static fn ($app) => new PaymentInitiator($app->make(ConnectionRepository::class), $app->make(ProviderRegistry::class),
+        $app->make(OperationRunner::class), $app->make(EventPublisher::class), pending: $app->make(PendingPayments::class)));
     $app->instance(StripeProvider::class, new StripeProvider(new FakeStripeHttp()));
     $app->make(ProviderRegistry::class)->registerProvider(StripeProvider::manifestDefinition(), StripeProvider::class);
 
