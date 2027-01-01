@@ -78,6 +78,10 @@ jobs:
           composer install --working-dir=core --no-interaction --no-progress
           if grep -q '"pestphp/pest"' composer.json; then composer install --no-interaction --no-progress; fi
 
+      # As an installation does: Evolution 3.6 brings a newer brick/math than aFina allows.
+      - name: Use the brick/math that aFina allows
+        run: composer update brick/math --working-dir=evolution/core --with "brick/math:$(jq -r '.require["brick/math"] // "*"' aFina/composer.json)" --no-interaction --no-progress
+
       # Only the libraries of its own: the CMS and aFina come from the checkouts above.
       - name: Install stripe/stripe-php
         run: |
