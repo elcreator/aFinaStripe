@@ -6,6 +6,10 @@ tags and pull requests.
 
 ## [Unreleased]
 
+### Added
+
+- The *Edit* page of a connection lists the webhook events to subscribe to, next to its address. Needs aFina 0.1.101.
+
 ### Fixed
 
 - *Check connection* works. It always failed with "Not implemented yet.", and aFina keeps the outcome as the connection's

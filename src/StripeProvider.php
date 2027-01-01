@@ -49,6 +49,7 @@ use Elcreator\aFina\Operations\OperationContext;
 use Elcreator\aFina\Operations\OperationNotSentException;
 use Elcreator\aFina\Operations\Recovery;
 use Elcreator\aFina\Security\SecretMask;
+use Elcreator\aFina\Webhooks\NamesWebhookEvents;
 use Illuminate\Container\Container;
 use Stripe\ApiRequestor;
 use Stripe\Exception\ApiConnectionException;
@@ -74,7 +75,7 @@ use Stripe\WebhookSignature;
  * Money is recorded only from verified webhooks and authenticated lookups.
  */
 final class StripeProvider implements PaymentProviderInterface, WebhookPaymentProvider, RecoversCreate, Refundable, RecurringProvider,
-    ExpiresCheckout, ChangesPriceWhenPaid, ReportsRefunds, ReportsPaymentStatus, CancelsPayment
+    ExpiresCheckout, ChangesPriceWhenPaid, ReportsRefunds, ReportsPaymentStatus, CancelsPayment, NamesWebhookEvents
 {
     public const ID = 'stripe';
 
@@ -1777,6 +1778,13 @@ final class StripeProvider implements PaymentProviderInterface, WebhookPaymentPr
         $money = is_int($d['amount'] ?? null) && is_string($d['currency'] ?? null) ? StripeAmount::fromStripe($d['amount'], $d['currency']) : null;
 
         return $money ?? throw new FinanceException('The Stripe capture amount is not representable.');
+    }
+
+    /** aFina lists them next to the webhook address of the connection. */
+    public function webhookEvents(ConnectionInterface $connection): array
+    {
+        return [...self::SESSION_EVENTS, self::INTENT_SUCCEEDED, self::INTENT_FAILED, ...self::REFUND_EVENTS, self::CHARGE_REFUNDED,
+            ...StripeBillingEvents::SUBSCRIPTION_EVENTS, StripeBillingEvents::INVOICE_PAID, ...array_keys(StripeBillingEvents::INVOICE_FAILURES)];
     }
 
     /** @return array<string, scalar|null> */
