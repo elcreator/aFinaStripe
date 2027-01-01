@@ -44,8 +44,12 @@ service provider registers itself through Laravel package discovery; Composer al
 
 ```sh
 cd core
-composer require elcreator/afinastripe
+php artisan package:installrequire elcreator/afinastripe "*"
+php artisan migrate
 ```
+
+The CMS's own command adds the package to `core/custom/composer.json` and puts the previous state back when the
+installation fails.
 
 ## Quick start
 
