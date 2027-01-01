@@ -31,7 +31,7 @@ lookups through the [aFina](https://github.com/elcreator/aFina) Finance layer.
 
 - PHP 8.3+ with `ext-json`
 - Evolution CMS 3.5.9+
-- aFina (`elcreator/afina`) 0.1.98 or later with its Finance layer, and the CMS scheduler running
+- aFina (`elcreator/afina`) 0.1.101 or later with its Finance layer, and the CMS scheduler running
   every minute (see aFina's "Scheduled tasks" in its operations docs)
 - A Stripe account
 - Optional: sCommerce, to offer the methods at checkout
@@ -61,9 +61,8 @@ installation fails.
 2. In the EVO manager, open Modules > aFina > Connections > *Add connection*, pick Stripe and enter
    the secret key, the account ID and the environment. *Webhook signing secret* is entered in
    step 3. Create one connection per environment: `test` with the test key, `live` with the live key.
-3. For each connection, add a webhook endpoint in the same Stripe mode
-   `https://<your site>/afina/finance/webhooks/<public id of the connection>` and subscribe it to
-   the events in [Webhook events](docs/webhooks.md). Paste its signing secret (`whsec_…`) into the
+3. For each connection, open *Edit*, copy the *Webhook address* and add it as a webhook endpoint in the same Stripe mode.
+   Subscribe it to the events listed there ([what each one does](docs/webhooks.md)). Paste its signing secret (`whsec_…`) into the
    connection's *Webhook signing secret* with *Edit*.
    The connection is checked with Stripe and becomes `active`; until then it takes no payments. *Check connection*
    repeats the check.
