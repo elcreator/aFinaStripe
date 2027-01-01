@@ -1,0 +1,98 @@
+name: Tests
+
+# The package has no vendor tree of its own: the suite borrows the autoloader and Pest of an Evolution CMS core
+# (EVO_CORE_PATH_TEST) and runs against a checkout of aFina (AFINA_PATH_TEST), on in-memory SQLite.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: PHP ${{ matrix.php }}, Evolution ${{ matrix.evo }}, aFina ${{ matrix.afina }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # lowest: the oldest aFina that composer.json allows
+          - { php: '8.3', evo: 3.5.x, afina: lowest }
+          - { php: '8.4', evo: 3.5.x, afina: main }
+          - { php: '8.4', evo: 3.6.x, afina: main }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: package
+          persist-credentials: false
+
+      - name: Version of aFina to test with
+        id: afina
+        env:
+          WANTED: ${{ matrix.afina }}
+        run: |
+          [ "$WANTED" != lowest ] || WANTED=$(jq -r '.require["elcreator/afina"]' package/composer.json | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+          echo "aFina $WANTED"; echo "ref=$WANTED" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: elcreator/aFina
+          ref: ${{ steps.afina.outputs.ref }}
+          path: aFina
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: evolution-cms/evolution
+          ref: ${{ matrix.evo }}
+          path: evolution
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: bcmath, ctype, dom, fileinfo, gd, iconv, intl, mbstring, openssl, pdo, pdo_sqlite, simplexml, sodium, xml, xmlreader, zip
+          ini-values: memory_limit=3G
+          coverage: none
+          tools: composer:v2
+
+      # Downloads of release archives from GitHub are limited hard for anonymous callers.
+      - run: composer config --global --auth github-oauth.github.com "${{ github.token }}"
+
+      - run: composer validate --no-check-publish --no-check-lock
+        working-directory: package
+
+      # Evolution 3.5 keeps its test tools in the root composer.json, 3.6 in core/composer.json.
+      - name: Install the core and its test tools
+        working-directory: evolution
+        run: |
+          rm -rf vendor core/vendor
+          composer install --working-dir=core --no-interaction --no-progress
+          if grep -q '"pestphp/pest"' composer.json; then composer install --no-interaction --no-progress; fi
+
+      # As an installation does: Evolution 3.6 brings a newer brick/math than aFina allows.
+      - name: Use the brick/math that aFina allows
+        run: composer update brick/math --working-dir=evolution/core --with "brick/math:$(jq -r '.require["brick/math"] // "*"' aFina/composer.json)" --no-interaction --no-progress
+
+      # Only the libraries of its own: the CMS and aFina come from the checkouts above.
+      - name: Install stripe/stripe-php
+        run: |
+          composer require --working-dir="$(mktemp -d | tee lib.txt)" --no-interaction --no-progress "stripe/stripe-php:^23.1"
+          mv "$(cat lib.txt)/vendor" package/vendor
+
+      - name: Run the suite
+        working-directory: package
+        env:
+          EVO_CORE_PATH_TEST: ${{ github.workspace }}/evolution/core
+          AFINA_PATH_TEST: ${{ github.workspace }}/aFina
+        run: |
+          root=../evolution; [ -f $root/vendor/pestphp/pest/bin/pest ] || root=../evolution/core
+          php $root/vendor/pestphp/pest/bin/pest --no-coverage --test-directory="$(realpath --relative-to=$root tests)"
